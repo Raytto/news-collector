@@ -278,6 +278,67 @@ def ensure_db() -> None:
         except sqlite3.DatabaseError:
             # Best effort; ignore if tables missing during early bootstrap
             pass
+        # Seed default pipeline classes and allowlists
+        try:
+            cur.execute(
+                "INSERT OR IGNORE INTO pipeline_classes (key, label_zh, description, enabled) VALUES ('general_news', '综合资讯', '通用资讯管线', 1)"
+            )
+            cur.execute(
+                "INSERT OR IGNORE INTO pipeline_classes (key, label_zh, description, enabled) VALUES ('legou_minigame', '乐狗副玩法', 'YouTube 小游戏推荐', 1)"
+            )
+            cur.execute(
+                "INSERT OR IGNORE INTO pipeline_classes (key, label_zh, description, enabled) VALUES ('rok_minigame', 'ROK 副玩法新游', 'ROK 副玩法新游推荐', 1)"
+            )
+            row_general = cur.execute("SELECT id FROM pipeline_classes WHERE key='general_news'").fetchone()
+            row_legou = cur.execute("SELECT id FROM pipeline_classes WHERE key='legou_minigame'").fetchone()
+            row_rok = cur.execute("SELECT id FROM pipeline_classes WHERE key='rok_minigame'").fetchone()
+            if row_general:
+                gid = int(row_general[0])
+                for cat in ("game", "tech", "general", "humanities"):
+                    cur.execute(
+                        "INSERT OR IGNORE INTO pipeline_class_categories (pipeline_class_id, category_key) VALUES (?, ?)",
+                        (gid, cat),
+                    )
+                for ev in ("news_evaluator",):
+                    cur.execute(
+                        "INSERT OR IGNORE INTO pipeline_class_evaluators (pipeline_class_id, evaluator_key) VALUES (?, ?)",
+                        (gid, ev),
+                    )
+                for wt in ("email_news", "feishu_news", "feishu_md", "info_html"):
+                    cur.execute(
+                        "INSERT OR IGNORE INTO pipeline_class_writers (pipeline_class_id, writer_type) VALUES (?, ?)",
+                        (gid, wt),
+                    )
+            if row_legou:
+                lid = int(row_legou[0])
+                cur.execute(
+                    "INSERT OR IGNORE INTO pipeline_class_categories (pipeline_class_id, category_key) VALUES (?, ?)",
+                    (lid, "game_yt"),
+                )
+                cur.execute(
+                    "INSERT OR IGNORE INTO pipeline_class_evaluators (pipeline_class_id, evaluator_key) VALUES (?, ?)",
+                    (lid, "legou_minigame_evaluator"),
+                )
+                cur.execute(
+                    "INSERT OR IGNORE INTO pipeline_class_writers (pipeline_class_id, writer_type) VALUES (?, ?)",
+                    (lid, "feishu_legou_game"),
+                )
+            if row_rok:
+                rid = int(row_rok[0])
+                cur.execute(
+                    "INSERT OR IGNORE INTO pipeline_class_categories (pipeline_class_id, category_key) VALUES (?, ?)",
+                    (rid, "game_yt"),
+                )
+                cur.execute(
+                    "INSERT OR IGNORE INTO pipeline_class_evaluators (pipeline_class_id, evaluator_key) VALUES (?, ?)",
+                    (rid, "rok_minigame_evaluator"),
+                )
+                cur.execute(
+                    "INSERT OR IGNORE INTO pipeline_class_writers (pipeline_class_id, writer_type) VALUES (?, ?)",
+                    (rid, "feishu_legou_game"),
+                )
+        except sqlite3.OperationalError:
+            pass
         conn.commit()
 
 

@@ -25,10 +25,23 @@ applyFavicon(siteIcon)
 const BUILD_TAG = 'frontend-20251128-02'
 console.info('[agentduck] build', BUILD_TAG)
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
+const rootEl = document.getElementById('root')
+
+ReactDOM.createRoot(rootEl!).render(
   <React.StrictMode>
     <BrowserRouter>
       <App />
     </BrowserRouter>
   </React.StrictMode>
 )
+
+// Remove initial loading mask once React is ready to paint.
+requestAnimationFrame(() => {
+  document.body.classList.remove('preloading')
+  const loader = document.getElementById('initial-loader')
+  if (loader) {
+    loader.classList.add('fade-out')
+    // Delay removal to allow the fade-out transition to finish.
+    setTimeout(() => loader.remove(), 350)
+  }
+})

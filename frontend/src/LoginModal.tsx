@@ -18,6 +18,13 @@ export default function LoginModal() {
     }
   }, [loginVisible])
 
+  const handleMissingEmail = (email: string) => {
+    setTab('signup')
+    setCodeSent(false)
+    form.setFieldsValue({ email })
+    message.error('邮箱未注册，已自动切换到注册模式')
+  }
+
   const onSendCode = async () => {
     const email = (form.getFieldValue('email') || '').trim()
     const name = (form.getFieldValue('name') || '').trim()
@@ -41,7 +48,11 @@ export default function LoginModal() {
       setCodeSent(true)
     } catch (err: any) {
       const detail = err?.response?.data?.detail || '发送失败'
-      message.error(detail)
+      if (tab === 'login' && typeof detail === 'string' && (detail.includes('不存在') || detail.includes('未注册'))) {
+        handleMissingEmail(email)
+      } else {
+        message.error(detail)
+      }
     } finally {
       setLoading(false)
     }
@@ -65,7 +76,11 @@ export default function LoginModal() {
       window.location.reload()
     } catch (err: any) {
       const detail = err?.response?.data?.detail || '校验失败'
-      message.error(detail)
+      if (tab === 'login' && typeof detail === 'string' && (detail.includes('不存在') || detail.includes('未注册'))) {
+        handleMissingEmail(email)
+      } else {
+        message.error(detail)
+      }
     } finally {
       setLoading(false)
     }

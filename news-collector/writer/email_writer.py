@@ -72,6 +72,14 @@ def _env_pipeline_id() -> Optional[int]:
         return None
 
 
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.OperationalError:
+        return False
+    return any(str(row[1]) == column for row in rows)
+
+
 def parse_limit_config(raw: Any) -> Tuple[Dict[str, int], int]:
     limit_map: Dict[str, int] = {}
     default_limit = DEFAULT_LIMIT_PER_CATEGORY
@@ -218,6 +226,9 @@ def _load_pipeline_cfg(conn: sqlite3.Connection, pipeline_id: int) -> Dict[str, 
 
 
 def _load_pipeline_meta(conn: sqlite3.Connection, pipeline_id: int) -> Dict[str, Any]:
+    env_key = (os.getenv("PIPELINE_EVALUATOR_KEY") or "").strip()
+    if env_key:
+        return {"evaluator_key": env_key}
     cur = conn.cursor()
     try:
         row = cur.execute("SELECT evaluator_key FROM pipelines WHERE id=?", (pipeline_id,)).fetchone()
@@ -402,33 +413,44 @@ def compute_weighted_score(scores: Dict[str, int], weights: Dict[str, float]) ->
 
 
 def load_article_scores(conn: sqlite3.Connection, evaluator_key: str = "news_evaluator") -> List[Dict[str, Any]]:
+    scoped_scores = _has_column(conn, "info_ai_scores", "evaluator_key")
+    review_has_concepts = _has_column(conn, "info_ai_review", "ai_key_concepts")
+    review_has_summary_long = _has_column(conn, "info_ai_review", "ai_summary_long")
+    review_has_eval = _has_column(conn, "info_ai_review", "evaluator_key")
+    extended = review_has_concepts or review_has_summary_long
     try:
-        rows = conn.execute(
-            """
-            SELECT
-                i.id,
-                i.category,
-                i.source,
-                i.publish,
-                i.title,
-                i.link,
-                i.store_link,
-                r.ai_comment,
-                r.ai_summary,
-                r.ai_key_concepts,
-                r.ai_summary_long,
-                m.key,
-                s.score
-            FROM info AS i
-            JOIN info_ai_scores AS s ON s.info_id = i.id
-            JOIN ai_metrics AS m ON m.id = s.metric_id AND m.active = 1
-            LEFT JOIN info_ai_review AS r ON r.info_id = i.id AND r.evaluator_key=?
-            """
-        , (evaluator_key,)).fetchall()
-        extended = True
-    except sqlite3.OperationalError:
-        # 兼容旧库（缺少 ai_key_concepts/ai_summary_long 列）
-        try:
+        if scoped_scores:
+            review_filter = "AND r.evaluator_key=?" if review_has_eval else ""
+            params: Tuple[Any, ...]
+            if review_filter:
+                params = (evaluator_key, evaluator_key)
+            else:
+                params = (evaluator_key,)
+            rows = conn.execute(
+                f"""
+                SELECT
+                    i.id,
+                    i.category,
+                    i.source,
+                    i.publish,
+                    i.title,
+                    i.link,
+                    i.store_link,
+                    r.ai_comment,
+                    r.ai_summary,
+                    r.ai_key_concepts,
+                    r.ai_summary_long,
+                    m.key,
+                    s.score
+                FROM info AS i
+                JOIN info_ai_scores AS s ON s.info_id = i.id AND s.evaluator_key=?
+                JOIN ai_metrics AS m ON m.id = s.metric_id AND m.active = 1
+                LEFT JOIN info_ai_review AS r ON r.info_id = i.id {review_filter}
+                """,
+                params,
+            ).fetchall()
+        else:
+            # Legacy single-evaluator scores table
             rows = conn.execute(
                 """
                 SELECT
@@ -441,15 +463,66 @@ def load_article_scores(conn: sqlite3.Connection, evaluator_key: str = "news_eva
                     i.store_link,
                     r.ai_comment,
                     r.ai_summary,
+                    r.ai_key_concepts,
+                    r.ai_summary_long,
                     m.key,
                     s.score
                 FROM info AS i
                 JOIN info_ai_scores AS s ON s.info_id = i.id
                 JOIN ai_metrics AS m ON m.id = s.metric_id AND m.active = 1
-                LEFT JOIN info_ai_review AS r ON r.info_id = i.id AND r.evaluator_key=?
-                """
-            , (evaluator_key,)).fetchall()
-            extended = False
+                LEFT JOIN info_ai_review AS r ON r.info_id = i.id
+                """,
+            ).fetchall()
+            extended = review_has_concepts or review_has_summary_long
+    except sqlite3.OperationalError:
+        try:
+            if scoped_scores:
+                review_filter = "AND r.evaluator_key=?" if review_has_eval else ""
+                params = (evaluator_key, evaluator_key) if review_filter else (evaluator_key,)
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        i.id,
+                        i.category,
+                        i.source,
+                        i.publish,
+                        i.title,
+                        i.link,
+                        i.store_link,
+                        r.ai_comment,
+                        r.ai_summary,
+                        m.key,
+                        s.score
+                    FROM info AS i
+                    JOIN info_ai_scores AS s ON s.info_id = i.id AND s.evaluator_key=?
+                    JOIN ai_metrics AS m ON m.id = s.metric_id AND m.active = 1
+                    LEFT JOIN info_ai_review AS r ON r.info_id = i.id {review_filter}
+                    """,
+                    params,
+                ).fetchall()
+                extended = False
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        i.id,
+                        i.category,
+                        i.source,
+                        i.publish,
+                        i.title,
+                        i.link,
+                        i.store_link,
+                        r.ai_comment,
+                        r.ai_summary,
+                        m.key,
+                        s.score
+                    FROM info AS i
+                    JOIN info_ai_scores AS s ON s.info_id = i.id
+                    JOIN ai_metrics AS m ON m.id = s.metric_id AND m.active = 1
+                    LEFT JOIN info_ai_review AS r ON r.info_id = i.id
+                    """,
+                ).fetchall()
+                extended = False
         except sqlite3.OperationalError as exc:
             raise SystemExit("缺少 AI 评分数据表 (info_ai_scores)，请先运行 evaluator 生成评分。") from exc
     articles: Dict[int, Dict[str, Any]] = {}

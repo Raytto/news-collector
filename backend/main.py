@@ -22,9 +22,21 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
 from . import db
+import progress_state
 from .domain.weekday import coerce as weekday_coerce
 
 FEISHU_CHAT_MAX_PAGE_SIZE = 100  # Per Feishu docs, current hard limit is 100
+RESOURCE_TYPES = {"pipeline_class", "evaluator", "writer_type"}
+INFO_SEARCH_FIELD_ALLOWLIST = {
+    "title",
+    "link",
+    "detail",
+    "ai_summary",
+    "ai_summary_long",
+    "ai_comment",
+    "ai_key_concepts",
+}
+DEFAULT_INFO_SEARCH_FIELDS = ("title", "link")
 
 
 class PipelineBase(BaseModel):
@@ -98,6 +110,13 @@ class PipelineClassPayload(BaseModel):
     categories: list[str] = Field(default_factory=list)
     evaluators: list[str] = Field(default_factory=list)
     writers: list[str] = Field(default_factory=list)
+    visibility: str = "public"
+    whitelist_user_ids: list[int] = Field(default_factory=list)
+
+    @field_validator("visibility")
+    @classmethod
+    def _validate_visibility(cls, v: str) -> str:  # type: ignore[override]
+        return _normalize_visibility_value(v)
 
 
 class PipelineClassUpdatePayload(BaseModel):
@@ -108,6 +127,15 @@ class PipelineClassUpdatePayload(BaseModel):
     categories: Optional[list[str]] = None
     evaluators: Optional[list[str]] = None
     writers: Optional[list[str]] = None
+    visibility: Optional[str] = None
+    whitelist_user_ids: Optional[list[int]] = None
+
+    @field_validator("visibility")
+    @classmethod
+    def _validate_visibility(cls, v: Optional[str]) -> Optional[str]:  # type: ignore[override]
+        if v is None:
+            return None
+        return _normalize_visibility_value(v)
 
 
 class CategoryPayload(BaseModel):
@@ -166,6 +194,13 @@ class EvaluatorPayload(BaseModel):
     prompt: Optional[str] = None
     active: int = Field(1, ge=0, le=1)
     metrics: list[str] = Field(default_factory=list)
+    visibility: str = "public"
+    whitelist_user_ids: list[int] = Field(default_factory=list)
+
+    @field_validator("visibility")
+    @classmethod
+    def _validate_visibility(cls, v: str) -> str:  # type: ignore[override]
+        return _normalize_visibility_value(v)
 
 
 class EvaluatorUpdatePayload(BaseModel):
@@ -174,6 +209,15 @@ class EvaluatorUpdatePayload(BaseModel):
     prompt: Optional[str] = None
     active: Optional[int] = Field(None, ge=0, le=1)
     metrics: Optional[list[str]] = None
+    visibility: Optional[str] = None
+    whitelist_user_ids: Optional[list[int]] = None
+
+    @field_validator("visibility")
+    @classmethod
+    def _validate_visibility(cls, v: Optional[str]) -> Optional[str]:  # type: ignore[override]
+        if v is None:
+            return None
+        return _normalize_visibility_value(v)
 
 
 app = FastAPI(title="情报鸭 API", version="0.1.0")
@@ -227,6 +271,7 @@ MANUAL_PUSH_DAILY_LIMIT = int(os.getenv("MANUAL_PUSH_DAILY_LIMIT", "20") or 20)
 ROOT_DIR = Path(__file__).resolve().parents[1]
 PIPELINE_RUNNER = ROOT_DIR / "news-collector" / "write-deliver-pipeline" / "pipeline_runner.py"
 PYTHON_BIN = os.getenv("PYTHON") or sys.executable or "python3"
+PROGRESS_FILE = ROOT_DIR / "data" / "pipeline_progress.json"
 
 SIGNUP_DEFAULT_METRIC_WEIGHTS: tuple[tuple[str, float], ...] = (
     ("timeliness", 0.2),
@@ -359,11 +404,78 @@ class MeResponse(BaseModel):
     is_admin: int
 
 
+def _normalize_visibility_value(raw: str | None) -> str:
+    text = (raw or "").strip().lower()
+    if text in {"restricted", "private", "limit", "limited"}:
+        return "restricted"
+    return "public"
+
+
+class VisibilityRulePayload(BaseModel):
+    resource_type: str
+    resource_key: str
+    visibility: str = "public"
+    memo: Optional[str] = None
+    whitelist_user_ids: list[int] = Field(default_factory=list)
+
+    @field_validator("resource_type")
+    @classmethod
+    def _validate_resource_type(cls, v: str) -> str:  # type: ignore[override]
+        val = (v or "").strip()
+        if val not in RESOURCE_TYPES:
+            raise ValueError("resource_type 无效")
+        return val
+
+    @field_validator("visibility")
+    @classmethod
+    def _validate_visibility(cls, v: str) -> str:  # type: ignore[override]
+        return _normalize_visibility_value(v)
+
+
+class VisibilityRuleUpdatePayload(BaseModel):
+    visibility: Optional[str] = None
+    memo: Optional[str] = None
+    whitelist_user_ids: Optional[list[int]] = None
+
+    @field_validator("visibility")
+    @classmethod
+    def _validate_visibility(cls, v: Optional[str]) -> Optional[str]:  # type: ignore[override]
+        if v is None:
+            return None
+        return _normalize_visibility_value(v)
+
+
 async def _require_user(request: Request) -> dict:
     user = getattr(request.state, "user", None)
     if not user:
         raise HTTPException(status_code=401, detail="未登录")
     return user
+
+
+def _assert_resource_exists(conn: sqlite3.Connection, resource_type: str, resource_key: str) -> None:
+    if resource_type == "pipeline_class":
+        row = conn.execute("SELECT 1 FROM pipeline_classes WHERE key=?", (resource_key,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="管线类别不存在")
+    elif resource_type == "evaluator":
+        row = conn.execute("SELECT 1 FROM evaluators WHERE key=?", (resource_key,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="评估器不存在")
+    elif resource_type == "writer_type":
+        writer_types = db._known_writer_types(conn)  # type: ignore[attr-defined]
+        if resource_key not in writer_types:
+            raise HTTPException(status_code=404, detail="Writer 类型不存在")
+    else:
+        raise HTTPException(status_code=400, detail="resource_type 无效")
+
+
+def _get_class_key_by_id(conn: sqlite3.Connection, class_id: Optional[int]) -> Optional[str]:
+    if class_id is None:
+        return None
+    row = conn.execute("SELECT key FROM pipeline_classes WHERE id=?", (class_id,)).fetchone()
+    if not row:
+        return None
+    return str(row[0])
 
 
 @app.middleware("http")
@@ -678,6 +790,12 @@ def me(user: dict = Depends(_require_user)) -> MeResponse:
     return MeResponse(**user)
 
 
+@app.get("/me/visibility")
+def me_visibility(user: dict = Depends(_require_user)) -> dict:
+    with db.get_conn() as conn:
+        return db.list_visible_resources_for_user(conn, user)
+
+
 # -------------------- Admin: Users --------------------
 
 class UserUpdatePayload(BaseModel):
@@ -733,6 +851,79 @@ def admin_update_user(uid: int, payload: UserUpdatePayload, user: dict = Depends
         updated = db.get_user_by_id(conn, uid)
         assert updated is not None
         return updated
+
+
+@app.get("/admin/users/search")
+def admin_search_users(
+    q: str = Query(""),
+    limit: int = Query(20, ge=1, le=100),
+    user: dict = Depends(_require_user),
+) -> dict:
+    if int(user.get("is_admin", 0)) != 1:
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    with db.get_conn() as conn:
+        return {"items": db.search_users(conn, q, limit=limit)}
+
+
+@app.get("/admin/visibility/rules")
+def admin_list_visibility_rules(
+    resource_type: Optional[str] = Query(None),
+    q: Optional[str] = Query(None),
+    user: dict = Depends(_require_user),
+) -> dict:
+    if int(user.get("is_admin", 0)) != 1:
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    with db.get_conn() as conn:
+        return {"items": db.list_visibility_rules(conn, resource_type=resource_type, keyword=q)}
+
+
+@app.post("/admin/visibility/rules", status_code=201)
+def admin_create_visibility_rule(payload: VisibilityRulePayload, user: dict = Depends(_require_user)) -> dict:
+    if int(user.get("is_admin", 0)) != 1:
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    with db.get_conn() as conn:
+        _assert_resource_exists(conn, payload.resource_type, payload.resource_key)
+        rid = db.set_visibility_rule(
+            conn,
+            payload.resource_type,
+            payload.resource_key,
+            visibility=payload.visibility,
+            whitelist_user_ids=payload.whitelist_user_ids,
+            memo=payload.memo,
+            actor_user_id=int(user["id"]),
+        )
+        return {"id": rid, "rule": db.get_visibility_rule_by_id(conn, rid)}
+
+
+@app.patch("/admin/visibility/rules/{rid}")
+def admin_update_visibility_rule(rid: int, payload: VisibilityRuleUpdatePayload, user: dict = Depends(_require_user)) -> dict:
+    if int(user.get("is_admin", 0)) != 1:
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    with db.get_conn() as conn:
+        existing = db.get_visibility_rule_by_id(conn, rid)
+        if not existing:
+            raise HTTPException(status_code=404, detail="规则不存在")
+        _assert_resource_exists(conn, existing["resource_type"], existing["resource_key"])
+        db.set_visibility_rule(
+            conn,
+            existing["resource_type"],
+            existing["resource_key"],
+            visibility=payload.visibility if payload.visibility is not None else db._MISSING,  # type: ignore[attr-defined]
+            whitelist_user_ids=payload.whitelist_user_ids if payload.whitelist_user_ids is not None else db._MISSING,  # type: ignore[attr-defined]
+            memo=payload.memo if payload.memo is not None else db._MISSING,  # type: ignore[attr-defined]
+            actor_user_id=int(user["id"]),
+        )
+        updated = db.get_visibility_rule_by_id(conn, rid)
+        return {"id": rid, "rule": updated}
+
+
+@app.delete("/admin/visibility/rules/{rid}")
+def admin_delete_visibility_rule(rid: int, user: dict = Depends(_require_user)) -> dict:
+    if int(user.get("is_admin", 0)) != 1:
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    with db.get_conn() as conn:
+        db.delete_visibility_rule(conn, rid)
+        return {"ok": True}
 
 
 @app.post("/auth/login/code")
@@ -942,13 +1133,14 @@ def auth_logout(response: Response, sid: Optional[str] = Cookie(default=None)) -
 @app.get("/options")
 def options(user: dict = Depends(_require_user)) -> dict:
     with db.get_conn() as conn:
-        return db.fetch_options(conn)
+        return db.fetch_options(conn, user=user)
 
 
 @app.get("/pipeline-classes")
 def list_pipeline_classes(user: dict = Depends(_require_user)) -> list[dict]:
+    is_admin = int(user.get("is_admin", 0)) == 1
     with db.get_conn() as conn:
-        return db.fetch_pipeline_classes(conn)
+        return db.fetch_pipeline_classes(conn, include_whitelist=is_admin, user=user)
 
 
 @app.post("/pipeline-classes", status_code=201)
@@ -957,7 +1149,7 @@ def create_pipeline_class(payload: PipelineClassPayload, user: dict = Depends(_r
         raise HTTPException(status_code=403, detail="需要管理员权限")
     with db.get_conn() as conn:
         try:
-            new_id = db.create_pipeline_class(conn, payload.model_dump())
+            new_id = db.create_pipeline_class(conn, payload.model_dump(), actor_user_id=int(user["id"]))
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=400, detail="管线类别 key 已存在")
         except ValueError as exc:
@@ -971,7 +1163,12 @@ def update_pipeline_class(cid: int, payload: PipelineClassUpdatePayload, user: d
         raise HTTPException(status_code=403, detail="需要管理员权限")
     with db.get_conn() as conn:
         try:
-            db.update_pipeline_class(conn, cid, payload.model_dump(exclude_unset=True))
+            db.update_pipeline_class(
+                conn,
+                cid,
+                payload.model_dump(exclude_unset=True),
+                actor_user_id=int(user["id"]),
+            )
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=400, detail="管线类别 key 已存在")
         except ValueError as exc:
@@ -1107,9 +1304,26 @@ def list_infos(
     category: Optional[str] = None,
     source: Optional[str] = None,
     q: Optional[str] = None,
+    search_fields: Optional[str] = Query(
+        None,
+        description="逗号分隔的字段列表：title,link,detail,ai_summary,ai_summary_long,ai_comment,ai_key_concepts",
+    ),
+    evaluator_key: Optional[str] = Query(None, description="按评估器过滤评分/评语"),
 ) -> dict:
     limit = page_size
     offset = (page - 1) * page_size
+
+    def _parse_search_fields(raw: Optional[str]) -> list[str]:
+        if not raw:
+            return []
+        values = []
+        parts = raw.replace(";", ",").replace("|", ",").split(",")
+        for part in parts:
+            key = part.strip().lower()
+            if key and key in INFO_SEARCH_FIELD_ALLOWLIST and key not in values:
+                values.append(key)
+        return values
+
     with db.get_conn() as conn:
         return db.fetch_info_list(
             conn,
@@ -1118,6 +1332,8 @@ def list_infos(
             category=category,
             source=source,
             search=q,
+            search_fields=_parse_search_fields(search_fields),
+            evaluator_key=evaluator_key,
         )
 
 
@@ -1131,13 +1347,16 @@ def get_info_detail(info_id: int, user: dict = Depends(_require_user)) -> dict:
 
 
 @app.get("/infos/{info_id}/ai_review")
-def get_info_ai_review(info_id: int, user: dict = Depends(_require_user)) -> dict:
+def get_info_ai_review(
+    info_id: int,
+    evaluator_key: Optional[str] = Query(None, description="选择评估器，默认 news_evaluator"),
+    user: dict = Depends(_require_user),
+) -> dict:
     with db.get_conn() as conn:
         exists = conn.execute("SELECT 1 FROM info WHERE id=?", (info_id,)).fetchone()
         if not exists:
             raise HTTPException(status_code=404, detail="资讯不存在")
-        review = db.fetch_info_ai_review(conn, info_id)
-        review["has_review"] = review["final_score"] is not None or bool(review["scores"])
+        review = db.fetch_info_ai_review(conn, info_id, evaluator_key=evaluator_key)
         return review
 
 
@@ -1191,8 +1410,9 @@ def remove_ai_metric(metric_id: int, user: dict = Depends(_require_user)) -> dic
 
 @app.get("/evaluators")
 def list_evaluators(user: dict = Depends(_require_user)) -> list[dict]:
+    is_admin = int(user.get("is_admin", 0)) == 1
     with db.get_conn() as conn:
-        return db.fetch_evaluators(conn)
+        return db.fetch_evaluators(conn, include_whitelist=is_admin, user=user)
 
 
 @app.post("/evaluators", status_code=201)
@@ -1201,7 +1421,7 @@ def create_evaluator(payload: EvaluatorPayload, user: dict = Depends(_require_us
         raise HTTPException(status_code=403, detail="需要管理员权限")
     with db.get_conn() as conn:
         try:
-            new_id = db.create_evaluator(conn, payload.model_dump())
+            new_id = db.create_evaluator(conn, payload.model_dump(), actor_user_id=int(user["id"]))
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=400, detail="评估器 key 已存在")
         except ValueError as exc:
@@ -1215,7 +1435,12 @@ def update_evaluator(evaluator_id: int, payload: EvaluatorUpdatePayload, user: d
         raise HTTPException(status_code=403, detail="需要管理员权限")
     with db.get_conn() as conn:
         try:
-            db.update_evaluator(conn, evaluator_id, payload.model_dump(exclude_unset=True))
+            db.update_evaluator(
+                conn,
+                evaluator_id,
+                payload.model_dump(exclude_unset=True),
+                actor_user_id=int(user["id"]),
+            )
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=400, detail="评估器 key 已存在")
         except ValueError as exc:
@@ -1340,7 +1565,19 @@ def list_pipelines(user: dict = Depends(_require_user)) -> list[dict]:
         if int(user.get("is_admin", 0)) == 1:
             return items
         uid = int(user["id"])
-        return [it for it in items if (it.get("owner_user_id") == uid)]
+        class_rows = conn.execute("SELECT id, key FROM pipeline_classes").fetchall()
+        class_map = {int(row["id"]): str(row["key"]) for row in class_rows}
+        visible: list[dict] = []
+        for it in items:
+            if it.get("owner_user_id") != uid:
+                continue
+            cls_key = class_map.get(it.get("pipeline_class_id")) if it.get("pipeline_class_id") is not None else None
+            if cls_key:
+                allowed, _reason = db.can_access_resource(conn, "pipeline_class", cls_key, user)
+                if not allowed:
+                    continue
+            visible.append(it)
+        return visible
 
 
 def _validate_manual_push(conn: sqlite3.Connection, uid: int) -> tuple[int, str]:
@@ -1360,16 +1597,64 @@ def _validate_manual_push(conn: sqlite3.Connection, uid: int) -> tuple[int, str]
     return count_today, today_str
 
 
-def _start_pipeline_process(pid: int) -> None:
+def _start_pipeline_process(pid: int, *, run_id: str | None = None, pipeline_name: str | None = None) -> None:
     if not PIPELINE_RUNNER.exists():
         raise HTTPException(status_code=500, detail="未找到 pipeline_runner 脚本")
     cmd = [PYTHON_BIN, str(PIPELINE_RUNNER), "--id", str(pid), "--ignore-weekday"]
     env = os.environ.copy()
     env.setdefault("FORCE_RUN", "1")  # 覆盖周几限制
+    if run_id:
+        try:
+            progress_state.init_run(PROGRESS_FILE, run_id, pid, pipeline_name)
+        except Exception:
+            pass
+        env["PIPELINE_PROGRESS_FILE"] = str(PROGRESS_FILE)
+        env["PIPELINE_PROGRESS_RUN_ID"] = run_id
+        env["PIPELINE_PROGRESS_PIPELINE_ID"] = str(pid)
+        if pipeline_name:
+            env["PIPELINE_PROGRESS_PIPELINE_NAME"] = pipeline_name
     try:
-        subprocess.Popen(cmd, env=env)
+        # Block until管线执行完成，确保前端的“立即推送”进度条与真实执行完成时刻一致
+        subprocess.run(cmd, env=env, check=True)
+        if run_id:
+            try:
+                progress_state.mark_status(PROGRESS_FILE, run_id, pid, "success")
+            except Exception:
+                pass
     except OSError as exc:
+        if run_id:
+            try:
+                progress_state.mark_status(PROGRESS_FILE, run_id, pid, "failed", str(exc))
+            except Exception:
+                pass
         raise HTTPException(status_code=500, detail=f"触发执行失败: {exc}") from exc
+    except subprocess.CalledProcessError as exc:
+        if run_id:
+            try:
+                progress_state.mark_status(PROGRESS_FILE, run_id, pid, "failed", str(exc))
+            except Exception:
+                pass
+        raise HTTPException(status_code=500, detail="触发执行失败") from exc
+
+
+def _enforce_delivery_email_for_user(payload: dict, user: dict) -> None:
+    """Non-admin pipelines are restricted to send email to the owner account."""
+    try:
+        if int(user.get("is_admin", 0)) == 1:
+            return
+    except Exception:
+        return
+    user_email = str(user.get("email") or "").strip()
+    if not user_email:
+        return
+    delivery = payload.get("delivery")
+    if not isinstance(delivery, dict):
+        return
+    raw_kind = str(delivery.get("kind") or "").strip().lower()
+    kind = raw_kind or ("email" if "email" in delivery else None)
+    if kind == "email":
+        delivery["kind"] = "email"
+        delivery["email"] = user_email
 
 
 @app.get("/pipelines/{pid}")
@@ -1382,6 +1667,12 @@ def get_pipeline(pid: int, user: dict = Depends(_require_user)) -> dict:
             owner_id = (result.get("pipeline") or {}).get("owner_user_id")
             if owner_id is None or int(owner_id) != int(user["id"]):
                 raise HTTPException(status_code=403, detail="无权访问该投递")
+            class_id = (result.get("pipeline") or {}).get("pipeline_class_id")
+            class_key = _get_class_key_by_id(conn, class_id)
+            if class_key:
+                allowed, _reason = db.can_access_resource(conn, "pipeline_class", class_key, user)
+                if not allowed:
+                    raise HTTPException(status_code=403, detail="无权访问该投递")
         return result
 
 
@@ -1416,13 +1707,19 @@ async def create_pipeline(payload: PipelinePayload, request: Request, user: dict
                     normalized = _parse_weekday_string(raw_weekdays.decode("utf-8", errors="ignore"))
                 elif isinstance(raw_weekdays, str):
                     normalized = _parse_weekday_string(raw_weekdays)
-            result_pipeline = result.setdefault("pipeline", {})
-            result_pipeline["weekdays_json"] = normalized
-        try:
-            new_id = db.create_or_update_pipeline(conn, result, owner_user_id=owner_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"id": new_id}
+        result_pipeline = result.setdefault("pipeline", {})
+        result_pipeline["weekdays_json"] = normalized
+    _enforce_delivery_email_for_user(result, user)
+    try:
+        new_id = db.create_or_update_pipeline(
+            conn,
+            result,
+            owner_user_id=owner_id,
+            current_user=user,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"id": new_id}
 
 
 @app.put("/pipelines/{pid}")
@@ -1481,13 +1778,14 @@ async def update_pipeline(pid: int, payload: PipelinePayload, request: Request, 
                     normalized_weekdays = None
             result_pipeline = result.setdefault("pipeline", {})
             result_pipeline["weekdays_json"] = normalized_weekdays
+        _enforce_delivery_email_for_user(result, user)
         if _get_env_bool("DEBUG_PAYLOAD", False):
             try:
                 print(f"[DEBUG] update_pipeline pid={pid} model_dump_after_merge={result}")
             except Exception:
                 pass
         try:
-            db.create_or_update_pipeline(conn, result, pid=pid)
+            db.create_or_update_pipeline(conn, result, pid=pid, current_user=user)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return {"id": pid}
@@ -1505,14 +1803,19 @@ def manual_push_pipeline(pid: int, user: dict = Depends(_require_user)) -> dict:
         if int(user.get("is_admin", 0)) != 1:
             if owner_id is None or int(owner_id) != uid:
                 raise HTTPException(status_code=403, detail="无权操作该投递")
-        if int(pipeline_obj.get("enabled", 0)) != 1:
-            raise HTTPException(status_code=400, detail="请先启用该推送再执行")
+            class_key = _get_class_key_by_id(conn, pipeline_obj.get("pipeline_class_id"))
+            if class_key:
+                allowed, _reason = db.can_access_resource(conn, "pipeline_class", class_key, user)
+                if not allowed:
+                    raise HTTPException(status_code=403, detail="无权操作该投递")
         if not existed.get("writer"):
             raise HTTPException(status_code=400, detail="该推送缺少 writer 配置，无法执行")
         if not existed.get("delivery"):
             raise HTTPException(status_code=400, detail="该推送缺少投递配置，无法执行")
         count_today, today_str = _validate_manual_push(conn, uid)
-    _start_pipeline_process(pid)
+    pipeline_obj = existed.get("pipeline") or {}
+    run_id = f"{pid}-{int(datetime.utcnow().timestamp() * 1000)}-{secrets.token_hex(3)}"
+    _start_pipeline_process(pid, run_id=run_id, pipeline_name=pipeline_obj.get("name"))
     with db.get_conn() as conn:
         db.update_user_push_state(conn, uid, count=count_today + 1, date_str=today_str)
     remaining = max(MANUAL_PUSH_DAILY_LIMIT - (count_today + 1), 0)
@@ -1522,7 +1825,29 @@ def manual_push_pipeline(pid: int, user: dict = Depends(_require_user)) -> dict:
         "count_today": count_today + 1,
         "remaining_today": remaining,
         "cooldown_seconds": MANUAL_PUSH_COOLDOWN_SECONDS,
+        "run_id": run_id,
     }
+
+
+@app.get("/pipelines/{pid}/progress")
+def get_pipeline_progress(pid: int, run_id: str | None = Query(None), user: dict = Depends(_require_user)) -> dict:
+    with db.get_conn() as conn:
+        existed = db.fetch_pipeline(conn, pid)
+        if not existed:
+            raise HTTPException(status_code=404, detail="Pipeline not found")
+        if int(user.get("is_admin", 0)) != 1:
+            owner_id = (existed.get("pipeline") or {}).get("owner_user_id")
+            if owner_id is None or int(owner_id) != int(user["id"]):
+                raise HTTPException(status_code=403, detail="无权访问该投递")
+            class_key = _get_class_key_by_id(conn, (existed.get("pipeline") or {}).get("pipeline_class_id"))
+            if class_key:
+                allowed, _reason = db.can_access_resource(conn, "pipeline_class", class_key, user)
+                if not allowed:
+                    raise HTTPException(status_code=403, detail="无权访问该投递")
+    entry = progress_state.latest_for_pipeline(PROGRESS_FILE, pid, run_id)
+    if not entry:
+        return {"status": "idle"}
+    return entry
 
 
 @app.delete("/pipelines/{pid}")
@@ -1535,5 +1860,10 @@ def remove_pipeline(pid: int, user: dict = Depends(_require_user)) -> dict:
             owner_id = (existed.get("pipeline") or {}).get("owner_user_id")
             if owner_id is None or int(owner_id) != int(user["id"]):
                 raise HTTPException(status_code=403, detail="无权删除该投递")
+            class_key = _get_class_key_by_id(conn, (existed.get("pipeline") or {}).get("pipeline_class_id"))
+            if class_key:
+                allowed, _reason = db.can_access_resource(conn, "pipeline_class", class_key, user)
+                if not allowed:
+                    raise HTTPException(status_code=403, detail="无权删除该投递")
         db.delete_pipeline(conn, pid)
         return {"ok": True}

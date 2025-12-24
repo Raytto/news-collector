@@ -20,6 +20,13 @@ http.interceptors.response.use(
 )
 
 export type Me = { id: number; email: string; name: string; is_admin: number }
+export type VisibilityReason = 'public' | 'whitelist' | 'admin'
+export type VisibilityItem = { key: string; reason: VisibilityReason }
+export type VisibilityMap = {
+  pipeline_class: VisibilityItem[]
+  evaluator: VisibilityItem[]
+  writer_type: VisibilityItem[]
+}
 export type UnsubscribeResult = {
   ok: boolean
   email: string
@@ -89,6 +96,30 @@ export type ManualPushResponse = {
   count_today: number
   remaining_today: number
   cooldown_seconds: number
+  run_id?: string
+}
+
+export type PipelineProgressStage = {
+  key: string
+  label: string
+  status: 'waiting' | 'running' | 'done' | 'failed'
+  progress: number
+  total?: number | null
+  done?: number | null
+  skipped?: number | null
+  message?: string | null
+}
+
+export type PipelineProgress = {
+  status: 'running' | 'success' | 'failed' | 'idle'
+  run_id?: string
+  pipeline_id?: number
+  pipeline_name?: string | null
+  overall_percent?: number
+  stage_index?: number
+  stages?: PipelineProgressStage[]
+  updated_at?: string
+  message?: string | null
 }
 
 // --- Users (admin) ---
@@ -119,6 +150,7 @@ export type InfoListItem = {
   publish?: string | null
   link: string
   final_score?: number | null
+  review_count?: number | null
   review_updated_at?: string | null
 }
 
@@ -173,6 +205,8 @@ export type InfoDetail = {
   category_label?: string | null
   publish?: string | null
   link: string
+  store_link?: string | null
+  creator?: string | null
   detail?: string | null
 }
 
@@ -180,6 +214,12 @@ export type InfoReviewMetric = {
   metric_key: string
   metric_label: string
   score: number
+}
+
+export type InfoReviewEvaluator = {
+  key: string
+  label_zh?: string | null
+  active?: number | null
 }
 
 export type InfoReview = {
@@ -192,6 +232,8 @@ export type InfoReview = {
   updated_at?: string | null
   created_at?: string | null
   has_review?: boolean
+  evaluator_key?: string | null
+  available_evaluators?: InfoReviewEvaluator[]
   scores: InfoReviewMetric[]
 }
 
@@ -217,6 +259,17 @@ export type Evaluator = {
   metrics: string[]
   created_at?: string | null
   updated_at?: string | null
+  visibility?: 'public' | 'restricted'
+  whitelist_user_ids?: number[] | null
+  whitelist_users?: WhitelistUser[] | null
+  whitelist_count?: number
+  visibility_reason?: VisibilityReason
+}
+
+export type WhitelistUser = {
+  id: number
+  email: string
+  name?: string | null
 }
 
 export type PipelineClassOption = {
@@ -228,6 +281,11 @@ export type PipelineClassOption = {
   categories?: string[]
   evaluators?: string[]
   writers?: string[]
+  visibility?: 'public' | 'restricted'
+  visibility_reason?: VisibilityReason
+  whitelist_user_ids?: number[] | null
+  whitelist_users?: WhitelistUser[] | null
+  whitelist_count?: number
 }
 
 export type PipelineClass = {
@@ -241,6 +299,11 @@ export type PipelineClass = {
   writers: string[]
   created_at?: string | null
   updated_at?: string | null
+  visibility?: 'public' | 'restricted'
+  whitelist_user_ids?: number[] | null
+  whitelist_users?: WhitelistUser[] | null
+  whitelist_count?: number
+  visibility_reason?: VisibilityReason
 }
 
 export async function fetchPipelines(): Promise<PipelineListItem[]> {
@@ -250,6 +313,13 @@ export async function fetchPipelines(): Promise<PipelineListItem[]> {
 
 export async function pushPipelineNow(id: number): Promise<ManualPushResponse> {
   const { data } = await http.post(`/pipelines/${id}/push`)
+  return data
+}
+
+export async function fetchPipelineProgress(id: number, runId?: string | null): Promise<PipelineProgress> {
+  const { data } = await http.get(`/pipelines/${id}/progress`, {
+    params: { run_id: runId || undefined }
+  })
   return data
 }
 
@@ -278,6 +348,21 @@ export async function updateUser(
   payload: Partial<{ name: string; is_admin: number; enabled: number }>
 ): Promise<UserItem> {
   const { data } = await http.patch(`/admin/users/${id}`, payload)
+  return data
+}
+
+export async function searchUsers(keyword: string, limit = 20): Promise<UserItem[]> {
+  const { data } = await http.get('/admin/users/search', {
+    params: {
+      q: keyword,
+      limit
+    }
+  })
+  return Array.isArray(data?.items) ? data.items : []
+}
+
+export async function fetchVisibility(): Promise<VisibilityMap> {
+  const { data } = await http.get('/me/visibility')
   return data
 }
 
@@ -342,6 +427,8 @@ export async function fetchInfos(params: {
   category?: string | null
   source?: string | null
   q?: string | null
+  searchFields?: string[] | null
+  evaluatorKey?: string | null
 }): Promise<InfoListResponse> {
   const { data } = await http.get('/infos', {
     params: {
@@ -349,7 +436,11 @@ export async function fetchInfos(params: {
       page_size: params.pageSize,
       category: params.category || undefined,
       source: params.source || undefined,
-      q: params.q || undefined
+      q: params.q || undefined,
+      search_fields: Array.isArray(params.searchFields) && params.searchFields.length > 0
+        ? params.searchFields.join(',')
+        : undefined,
+      evaluator_key: params.evaluatorKey || undefined
     }
   })
   return data
@@ -360,8 +451,10 @@ export async function fetchInfoDetail(id: number): Promise<InfoDetail> {
   return data
 }
 
-export async function fetchInfoReview(id: number): Promise<InfoReview> {
-  const { data } = await http.get(`/infos/${id}/ai_review`)
+export async function fetchInfoReview(id: number, evaluatorKey?: string | null): Promise<InfoReview> {
+  const { data } = await http.get(`/infos/${id}/ai_review`, {
+    params: { evaluator_key: evaluatorKey || undefined }
+  })
   return data
 }
 
@@ -406,6 +499,8 @@ export async function createPipelineClass(payload: {
   categories?: string[]
   evaluators?: string[]
   writers?: string[]
+  visibility?: 'public' | 'restricted'
+  whitelist_user_ids?: number[]
 }): Promise<{ id: number }> {
   const { data } = await http.post('/pipeline-classes', payload)
   return data
@@ -421,6 +516,8 @@ export async function updatePipelineClass(
     categories: string[]
     evaluators: string[]
     writers: string[]
+    visibility: 'public' | 'restricted'
+    whitelist_user_ids: number[]
   }>
 ): Promise<{ id: number }> {
   const { data } = await http.put(`/pipeline-classes/${id}`, payload)
@@ -517,6 +614,8 @@ export async function createEvaluator(payload: {
   prompt?: string | null
   active?: number
   metrics?: string[]
+  visibility?: 'public' | 'restricted'
+  whitelist_user_ids?: number[]
 }): Promise<{ id: number }> {
   const { data } = await http.post('/evaluators', payload)
   return data
@@ -530,6 +629,8 @@ export async function updateEvaluator(
     prompt: string | null
     active: number
     metrics: string[]
+    visibility: 'public' | 'restricted'
+    whitelist_user_ids: number[]
   }>
 ): Promise<{ id: number }> {
   const { data } = await http.put(`/evaluators/${id}`, payload)

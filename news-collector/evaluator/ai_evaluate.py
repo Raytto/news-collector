@@ -90,6 +90,7 @@ DEFAULT_METRIC_SEED: Sequence[Dict[str, object]] = [
 ]
 
 LEGACY_BACKFILL_ENV = "AI_LEGACY_BACKFILL"
+DEFAULT_EVALUATOR_KEY = "news_evaluator"
 
 
 class AIClientError(RuntimeError):
@@ -154,7 +155,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hours", type=int, default=24, help="仅处理最近 N 小时内的资讯 (默认: 24)")
     parser.add_argument("--category", action="append", default=[], help="仅评估指定分类，可重复传入 (例如: --category game)")
     parser.add_argument("--source", action="append", default=[], help="仅评估指定来源标识，可重复传入 (例如: --source chuapp)")
-    parser.add_argument("--evaluator-key", default="news_evaluator", help="评估器标识，用于区分不同评审记录 (默认: news_evaluator)")
+    parser.add_argument(
+        "--evaluator-key",
+        default=DEFAULT_EVALUATOR_KEY,
+        help=f"评估器标识，用于区分不同评审记录 (默认: {DEFAULT_EVALUATOR_KEY})",
+    )
     parser.add_argument("--pipeline-id", type=int, help="指定管线 ID，按照管线配置限定指标/提示词")
     parser.add_argument(
         "--exportprompt",
@@ -210,6 +215,172 @@ def fill_prompt(template: str, mapping: Dict[str, str]) -> str:
     for key, value in mapping.items():
         result = result.replace(f"{{{{{key}}}}}", value)
     return result
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> list[tuple]:
+    try:
+        return conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def _pk_columns(rows: list[tuple]) -> list[str]:
+    return [str(row[1]) for row in rows if len(row) >= 6 and int(row[5] or 0) > 0]
+
+
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return any(str(row[1]) == column for row in _table_columns(conn, table))
+
+
+def _ensure_score_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_info_ai_scores_info_eval
+        ON info_ai_scores (info_id, evaluator_key)
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_info_ai_scores_eval_metric
+        ON info_ai_scores (evaluator_key, metric_id)
+        """
+    )
+
+
+def _ensure_review_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_info_ai_review_info_eval ON info_ai_review (info_id, evaluator_key)"
+    )
+
+
+def migrate_info_ai_review(conn: sqlite3.Connection) -> None:
+    cols = _table_columns(conn, "info_ai_review")
+    if cols:
+        pk_cols = set(_pk_columns(cols))
+        has_eval = any(str(row[1]) == "evaluator_key" for row in cols)
+        if has_eval and pk_cols == {"info_id", "evaluator_key"}:
+            _ensure_review_indexes(conn)
+            return
+    conn.execute("DROP TABLE IF EXISTS info_ai_review_v2")
+    conn.execute(
+        """
+        CREATE TABLE info_ai_review_v2 (
+            info_id       INTEGER NOT NULL,
+            evaluator_key TEXT NOT NULL DEFAULT 'news_evaluator',
+            final_score   REAL    NOT NULL DEFAULT 0.0,
+            ai_comment    TEXT    NOT NULL,
+            ai_summary    TEXT    NOT NULL,
+            ai_key_concepts TEXT,
+            ai_summary_long TEXT,
+            raw_response  TEXT,
+            created_at    TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at    TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (info_id, evaluator_key),
+            FOREIGN KEY (info_id) REFERENCES info(id)
+        )
+        """
+    )
+    has_old_table = bool(cols)
+    if has_old_table:
+        col_names = {str(row[1]) for row in cols}
+        has_concepts = "ai_key_concepts" in col_names
+        has_summary_long = "ai_summary_long" in col_names
+        has_eval_col = "evaluator_key" in col_names
+        conn.execute(
+            f"""
+            INSERT INTO info_ai_review_v2 (
+                info_id, evaluator_key, final_score, ai_comment, ai_summary,
+                ai_key_concepts, ai_summary_long, raw_response, created_at, updated_at
+            )
+            SELECT
+                info_id,
+                COALESCE({'evaluator_key' if has_eval_col else f"'{DEFAULT_EVALUATOR_KEY}'"}, '{DEFAULT_EVALUATOR_KEY}'),
+                COALESCE(final_score, 0.0),
+                COALESCE(ai_comment, ''),
+                COALESCE(ai_summary, ''),
+                {"ai_key_concepts" if has_concepts else "NULL"},
+                {"ai_summary_long" if has_summary_long else "NULL"},
+                raw_response,
+                created_at,
+                updated_at
+            FROM info_ai_review
+            """
+        )
+        conn.execute("ALTER TABLE info_ai_review RENAME TO info_ai_review_old")
+    conn.execute("ALTER TABLE info_ai_review_v2 RENAME TO info_ai_review")
+    _ensure_review_indexes(conn)
+    if has_old_table:
+        try:
+            conn.execute("DROP TABLE info_ai_review_old")
+        except Exception:
+            pass
+    conn.commit()
+
+
+def migrate_info_ai_scores(conn: sqlite3.Connection) -> None:
+    cols = _table_columns(conn, "info_ai_scores")
+    if cols:
+        pk_cols = set(_pk_columns(cols))
+        has_eval = any(str(row[1]) == "evaluator_key" for row in cols)
+        if has_eval and pk_cols == {"info_id", "evaluator_key", "metric_id"}:
+            _ensure_score_indexes(conn)
+            return
+    conn.execute("DROP TABLE IF EXISTS info_ai_scores_v2")
+    conn.execute(
+        """
+        CREATE TABLE info_ai_scores_v2 (
+            info_id       INTEGER NOT NULL,
+            evaluator_key TEXT NOT NULL DEFAULT 'news_evaluator',
+            metric_id     INTEGER NOT NULL,
+            score         INTEGER NOT NULL,
+            created_at    TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at    TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (info_id, evaluator_key, metric_id),
+            FOREIGN KEY (info_id) REFERENCES info(id),
+            FOREIGN KEY (metric_id) REFERENCES ai_metrics(id)
+        )
+        """
+    )
+    has_old_table = bool(cols)
+    if has_old_table:
+        col_names = {str(row[1]) for row in cols}
+        has_eval_col = "evaluator_key" in col_names
+        has_created = "created_at" in col_names
+        has_updated = "updated_at" in col_names
+        review_has_eval = _has_column(conn, "info_ai_review", "evaluator_key")
+        if has_eval_col:
+            conn.execute(
+                f"""
+                INSERT INTO info_ai_scores_v2 (info_id, evaluator_key, metric_id, score, created_at, updated_at)
+                SELECT info_id, evaluator_key, metric_id, score,
+                       {"created_at" if has_created else "CURRENT_TIMESTAMP"},
+                       {"updated_at" if has_updated else "CURRENT_TIMESTAMP"}
+                FROM info_ai_scores
+                """
+            )
+        else:
+            conn.execute(
+                f"""
+                INSERT INTO info_ai_scores_v2 (info_id, evaluator_key, metric_id, score, created_at, updated_at)
+                SELECT s.info_id,
+                       COALESCE(r.evaluator_key, '{DEFAULT_EVALUATOR_KEY}') AS evaluator_key,
+                       s.metric_id,
+                       s.score,
+                       {"s.created_at" if has_created else "CURRENT_TIMESTAMP"},
+                       {"s.updated_at" if has_updated else "CURRENT_TIMESTAMP"}
+                FROM info_ai_scores AS s
+                {"LEFT JOIN info_ai_review AS r ON r.info_id = s.info_id" if review_has_eval else ""}
+                """
+            )
+        conn.execute("ALTER TABLE info_ai_scores RENAME TO info_ai_scores_old")
+    conn.execute("ALTER TABLE info_ai_scores_v2 RENAME TO info_ai_scores")
+    _ensure_score_indexes(conn)
+    if has_old_table:
+        try:
+            conn.execute("DROP TABLE info_ai_scores_old")
+        except Exception:
+            pass
+    conn.commit()
 
 
 def load_allowed_metric_keys(conn: sqlite3.Connection, evaluator_key: str) -> Set[str]:
@@ -362,60 +533,8 @@ def ensure_ai_tables(conn: sqlite3.Connection) -> None:
         ON ai_metrics (active, sort_order)
         """
     )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS info_ai_scores (
-            info_id    INTEGER NOT NULL,
-            metric_id  INTEGER NOT NULL,
-            score      INTEGER NOT NULL,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (info_id, metric_id),
-            FOREIGN KEY (info_id) REFERENCES info(id),
-            FOREIGN KEY (metric_id) REFERENCES ai_metrics(id)
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_info_ai_scores_info
-        ON info_ai_scores (info_id)
-        """
-    )
-    conn.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_info_ai_scores_metric
-        ON info_ai_scores (metric_id)
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS info_ai_review (
-            info_id     INTEGER PRIMARY KEY,
-            final_score REAL    NOT NULL DEFAULT 0.0,
-            ai_comment  TEXT    NOT NULL,
-            ai_summary  TEXT    NOT NULL,
-            raw_response TEXT,
-            created_at  TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at  TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (info_id) REFERENCES info(id)
-        )
-        """
-    )
-    review_columns = {row[1] for row in conn.execute("PRAGMA table_info(info_ai_review)").fetchall()}
-    if "ai_key_concepts" not in review_columns:
-        conn.execute("ALTER TABLE info_ai_review ADD COLUMN ai_key_concepts TEXT")
-    if "ai_summary_long" not in review_columns:
-        conn.execute("ALTER TABLE info_ai_review ADD COLUMN ai_summary_long TEXT")
-    if "evaluator_key" not in review_columns:
-        conn.execute("ALTER TABLE info_ai_review ADD COLUMN evaluator_key TEXT NOT NULL DEFAULT 'news_evaluator'")
-    # Unique composite index (best effort)
-    try:
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_info_ai_review_info_eval ON info_ai_review(info_id, evaluator_key)"
-        )
-    except Exception:
-        pass
+    migrate_info_ai_review(conn)
+    migrate_info_ai_scores(conn)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS evaluators (
@@ -441,35 +560,42 @@ def ensure_ai_tables(conn: sqlite3.Connection) -> None:
         )
         """
     )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_evaluator_metrics_eval ON evaluator_metrics (evaluator_id)"
-    )
-    # 兼容旧库缺少字段
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_evaluator_metrics_eval ON evaluator_metrics (evaluator_id)")
     eval_cols = {row[1] for row in conn.execute("PRAGMA table_info(evaluators)").fetchall()}
     if "prompt" not in eval_cols:
         conn.execute("ALTER TABLE evaluators ADD COLUMN prompt TEXT")
     if "active" not in eval_cols:
         conn.execute("ALTER TABLE evaluators ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
     seed_default_metrics(conn)
-    # 填充默认评估器
     seed_defs = (
-        ("news_evaluator", "资讯评估器", "通用资讯评估"),
-        ("legou_minigame_evaluator", "乐狗副玩法评估器", "乐狗 YouTube 副玩法评估"),
+        ("news_evaluator", "资讯评估器", "通用资讯评估", ""),
+        ("legou_minigame_evaluator", "乐狗副玩法评估器", "乐狗 YouTube 副玩法评估", ""),
+        ("rok_minigame_evaluator", "ROK 副玩法评估器", "ROK 副玩法新游评估", ""),
     )
-    for key, label, desc in seed_defs:
+    for key, label, desc, prompt in seed_defs:
         conn.execute(
             "INSERT OR IGNORE INTO evaluators (key, label_zh, description, prompt, active) VALUES (?, ?, ?, ?, 1)",
-            (key, label, desc, ""),
+            (key, label, desc, prompt),
         )
+        if prompt:
+            conn.execute(
+                """
+                UPDATE evaluators
+                SET prompt=COALESCE(NULLIF(prompt, ''), ?)
+                WHERE key=?
+                """,
+                (prompt, key),
+            )
     try:
         metric_rows = conn.execute("SELECT id, key FROM ai_metrics WHERE active=1").fetchall()
         metric_id_map = {str(row[1]): int(row[0]) for row in metric_rows}
-        for key, _, _ in seed_defs:
+        for key, _, _, _ in seed_defs:
             row = conn.execute("SELECT id FROM evaluators WHERE key=?", (key,)).fetchone()
             if not row:
                 continue
             ev_id = int(row[0])
-            if key == "legou_minigame_evaluator":
+            allowed_keys: list[str]
+            if key in {"legou_minigame_evaluator", "rok_minigame_evaluator"}:
                 allowed_keys = ["rok_cod_fit"]
                 conn.execute("DELETE FROM evaluator_metrics WHERE evaluator_id=?", (ev_id,))
             elif key == "news_evaluator":
@@ -596,7 +722,7 @@ def fetch_candidates(
     hours: int,
     categories: Optional[List[str]] = None,
     sources: Optional[List[str]] = None,
-    evaluator_key: str = "news_evaluator",
+    evaluator_key: str = DEFAULT_EVALUATOR_KEY,
 ) -> List[Article]:
     rows = conn.execute(
         """
@@ -835,19 +961,33 @@ def store_evaluation(
     evaluator_key: str,
 ) -> None:
     score_rows = [
-        (evaluation.info_id, metric.id, evaluation.scores[metric.key])
+        (evaluation.info_id, evaluator_key, metric.id, evaluation.scores[metric.key])
         for metric in metrics
     ]
-    conn.executemany(
-        """
-        INSERT INTO info_ai_scores (info_id, metric_id, score, updated_at)
-        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(info_id, metric_id) DO UPDATE SET
-            score=excluded.score,
-            updated_at=CURRENT_TIMESTAMP
-        """,
-        score_rows,
-    )
+    try:
+        conn.executemany(
+            """
+            INSERT INTO info_ai_scores (info_id, evaluator_key, metric_id, score, updated_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(info_id, evaluator_key, metric_id) DO UPDATE SET
+                score=excluded.score,
+                updated_at=CURRENT_TIMESTAMP
+            """,
+            score_rows,
+        )
+    except sqlite3.OperationalError:
+        # Legacy fallback without evaluator_key column
+        legacy_rows = [(row[0], row[2], row[3]) for row in score_rows]
+        conn.executemany(
+            """
+            INSERT INTO info_ai_scores (info_id, metric_id, score, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(info_id, metric_id) DO UPDATE SET
+                score=excluded.score,
+                updated_at=CURRENT_TIMESTAMP
+            """,
+            legacy_rows,
+        )
 
     key_concepts_value = (
         json.dumps(evaluation.key_concepts, ensure_ascii=False) if evaluation.key_concepts else None
@@ -968,7 +1108,7 @@ def evaluate_articles(
 def main() -> None:
     args = parse_args()
     limit = max(1, int(args.limit))
-    evaluator_key = (args.evaluator_key or "news_evaluator").strip() or "news_evaluator"
+    evaluator_key = (args.evaluator_key or DEFAULT_EVALUATOR_KEY).strip() or DEFAULT_EVALUATOR_KEY
     pipeline_id = args.pipeline_id if getattr(args, "pipeline_id", None) is not None else None
 
     db_path = Path(args.db)

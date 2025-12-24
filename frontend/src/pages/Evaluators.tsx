@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Button, Form, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Typography, message } from 'antd'
+import { Button, Form, Input, Modal, Popconfirm, Radio, Select, Space, Switch, Table, Tag, Typography, message } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { PlusOutlined } from '@ant-design/icons'
 import {
@@ -7,9 +7,11 @@ import {
   deleteEvaluator,
   fetchAiMetrics,
   fetchEvaluators,
+  searchUsers,
   updateEvaluator,
   type AiMetric,
-  type Evaluator
+  type Evaluator,
+  type WhitelistUser
 } from '../api'
 import { useAuth } from '../auth'
 
@@ -39,9 +41,23 @@ export default function Evaluators() {
   const [modalVisible, setModalVisible] = useState(false)
   const [saving, setSaving] = useState(false)
   const [editing, setEditing] = useState<Evaluator | null>(null)
+  const [userOptions, setUserOptions] = useState<{ value: number; label: string }[]>([])
+  const [searchingUser, setSearchingUser] = useState(false)
   const [form] = Form.useForm<EvaluatorFormValues>()
   const { user } = useAuth()
   const isAdmin = (user?.is_admin || 0) === 1
+  const mergedUserOptions = useMemo(() => {
+    const map = new Map<number, string>()
+    list.forEach((item) => {
+      ;(item.whitelist_users || []).forEach((u: WhitelistUser) => {
+        if (!u?.id) return
+        const label = `${u.name || u.email || u.id} (${u.email || u.id})`
+        map.set(u.id, label)
+      })
+    })
+    userOptions.forEach((opt) => map.set(opt.value, opt.label))
+    return Array.from(map.entries()).map(([value, label]) => ({ value, label }))
+  }, [list, userOptions])
 
   const metricOptions = useMemo(
     () =>
@@ -69,6 +85,25 @@ export default function Evaluators() {
     load()
   }, [])
 
+  const handleUserSearch = async (keyword: string) => {
+    const q = (keyword || '').trim()
+    if (!q) return
+    setSearchingUser(true)
+    try {
+      const users = await searchUsers(q)
+      setUserOptions(
+        users.map((u) => ({
+          value: u.id,
+          label: `${u.name || u.email || u.id} (${u.email})`
+        }))
+      )
+    } catch (err) {
+      message.error(getErrorMessage(err))
+    } finally {
+      setSearchingUser(false)
+    }
+  }
+
   const openCreate = () => {
     setEditing(null)
     setModalVisible(true)
@@ -78,7 +113,9 @@ export default function Evaluators() {
       description: '',
       prompt: '',
       metrics: metrics.map((m) => m.key),
-      active: true
+      active: true,
+      visibility: 'public',
+      whitelist_user_ids: []
     })
   }
 
@@ -91,7 +128,9 @@ export default function Evaluators() {
       description: item.description || '',
       prompt: item.prompt || '',
       metrics: item.metrics || [],
-      active: item.active === 1
+      active: item.active === 1,
+      visibility: item.visibility || 'public',
+      whitelist_user_ids: (item.whitelist_user_ids || []).map((v) => Number(v)).filter((n) => Number.isFinite(n))
     })
   }
 
@@ -115,14 +154,26 @@ export default function Evaluators() {
     }
   }
 
+  const normalizeUserIds = (ids?: Array<string | number>) => {
+    const result: number[] = []
+    ;(ids || []).forEach((v) => {
+      const num = Number(v)
+      if (Number.isFinite(num)) result.push(num)
+    })
+    return result
+  }
+
   const handleFinish = async (values: EvaluatorFormValues) => {
+    const whitelistIds = normalizeUserIds(values.whitelist_user_ids)
     const payload = {
       key: values.key.trim(),
       label_zh: values.label_zh.trim(),
       description: values.description?.trim() || null,
       prompt: values.prompt?.trim() || null,
       metrics: values.metrics || [],
-      active: values.active ? 1 : 0
+      active: values.active ? 1 : 0,
+      visibility: values.visibility || 'public',
+      whitelist_user_ids: whitelistIds
     }
 
     if (!payload.key) {
@@ -168,6 +219,20 @@ export default function Evaluators() {
       dataIndex: 'description',
       render: (v) => v || '—',
       ellipsis: true
+    },
+    {
+      title: '公开/私有',
+      dataIndex: 'visibility',
+      width: 140,
+      render: (_value, record) => {
+        const isPrivate = record.visibility === 'restricted'
+        const count = record.whitelist_count || (record.whitelist_user_ids || []).length || 0
+        return isPrivate ? (
+          <Tag color="red">{count > 0 ? `私有 · ${count} 人` : '私有'}</Tag>
+        ) : (
+          <Tag color="green">公开</Tag>
+        )
+      }
     },
     {
       title: '允许指标',
@@ -264,6 +329,30 @@ export default function Evaluators() {
               options={metricOptions}
               notFoundContent={<Typography.Text type="secondary">请先在“AI指标”里配置指标</Typography.Text>}
             />
+          </Form.Item>
+          <Form.Item name="visibility" label="可见性" initialValue="public">
+            <Radio.Group>
+              <Radio value="public">公开</Radio>
+              <Radio value="restricted">私有（白名单可见）</Radio>
+            </Radio.Group>
+          </Form.Item>
+          <Form.Item shouldUpdate noStyle>
+            {({ getFieldValue }) =>
+              getFieldValue('visibility') === 'restricted' ? (
+                <Form.Item name="whitelist_user_ids" label="白名单用户">
+                  <Select
+                    mode="multiple"
+                    allowClear
+                    showSearch
+                    filterOption={false}
+                    placeholder="输入 id/邮箱/昵称 搜索并添加"
+                    onSearch={handleUserSearch}
+                    loading={searchingUser}
+                    options={mergedUserOptions}
+                  />
+                </Form.Item>
+              ) : null
+            }
           </Form.Item>
           <Form.Item name="active" label="启用" valuePropName="checked">
             <Switch />

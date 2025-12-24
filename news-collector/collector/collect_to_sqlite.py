@@ -375,6 +375,35 @@ def _to_entry_dicts(mod) -> List[Dict[str, Any]]:
     raise RuntimeError(f"未找到可用于采集的入口函数: {mod.__name__}")
 
 
+_CREATOR_SUFFIX_RE = re.compile(
+    r"(?:[,\s]*)(?:co\.?\s*ltd|l\.l\.c\.?|llc|ltd|limited|inc|incorporated|corp|corporation)\.?$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_creator(text: str) -> str:
+    """Trim corporate suffixes to improve creator de-dup."""
+    if not text:
+        return ""
+    s = re.sub(r"\\s+", " ", str(text)).strip()
+    if not s:
+        return ""
+    while True:
+        new_s = _CREATOR_SUFFIX_RE.sub("", s).strip(" ,.-")
+        if new_s == s:
+            break
+        s = new_s
+    return s
+
+
+def _normalize_title_creator(title: str, creator: str) -> Optional[tuple[str, str]]:
+    t = str(title or "").strip()
+    c = _normalize_creator(creator)
+    if not (t and c):
+        return None
+    return (t.lower(), c.lower())
+
+
 def _coerce_entry(item: Dict[str, Any]) -> Optional[Entry]:
     title = str(item.get("title") or "").strip()
     link = str(item.get("url") or item.get("link") or "").strip()
@@ -388,7 +417,7 @@ def _coerce_entry(item: Dict[str, Any]) -> Optional[Entry]:
         or item.get("store")
         or ""
     ).strip()
-    creator = str(item.get("creator") or "").strip()
+    creator = _normalize_creator(str(item.get("creator") or "").strip())
     detail = str(item.get("detail") or "").strip()
     if not (title and link):
         return None
@@ -543,18 +572,19 @@ def _insert_entries(conn: sqlite3.Connection, entries: Iterable[Entry]) -> list[
     existing_title_creator: set[tuple[str, str]] = set()
     try:
         rows = cur.execute(
-            "SELECT lower(trim(title)), lower(trim(creator)) FROM info WHERE creator IS NOT NULL AND trim(creator) != ''"
+            "SELECT title, creator FROM info WHERE creator IS NOT NULL AND trim(creator) != ''"
         ).fetchall()
         for t, c in rows:
-            if t and c:
-                existing_title_creator.add((str(t), str(c)))
+            normalized = _normalize_title_creator(t, c)
+            if normalized:
+                existing_title_creator.add(normalized)
     except sqlite3.OperationalError:
         existing_title_creator = set()
     newly_added: list[Entry] = []
     for e in entries:
         normalized_tc: Optional[tuple[str, str]] = None
         if e.creator and e.title:
-            normalized_tc = (e.title.strip().lower(), e.creator.strip().lower())
+            normalized_tc = _normalize_title_creator(e.title, e.creator)
             if normalized_tc in existing_title_creator:
                 continue
         try:

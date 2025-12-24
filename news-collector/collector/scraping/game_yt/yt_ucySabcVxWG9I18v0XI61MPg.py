@@ -200,6 +200,66 @@ def _parse_store_links(desc: str) -> List[Tuple[str, str]]:
     return uniq
 
 
+def _guess_itunes_country(store_url: str) -> str:
+    try:
+        parts = [p for p in urlparse(store_url).path.split("/") if p]
+        if parts and re.fullmatch(r"[a-zA-Z]{2}", parts[0]):
+            return parts[0].lower()
+    except Exception:
+        pass
+    return "us"
+
+
+def _fetch_html_text(url: str) -> str:
+    try:
+        resp = requests.get(url, headers={"User-Agent": UA}, timeout=TIMEOUT)
+    except Exception:
+        return ""
+    enc = (resp.encoding or "").lower() if getattr(resp, "encoding", None) else ""
+    if enc in ("", "iso-8859-1"):
+        try:
+            resp.encoding = resp.apparent_encoding or "utf-8"
+        except Exception:
+            resp.encoding = "utf-8"
+    try:
+        return resp.text
+    except Exception:
+        try:
+            return resp.content.decode(resp.encoding or "utf-8", errors="ignore")
+        except Exception:
+            return ""
+
+
+def _fix_mojibake(text: str) -> str:
+    if not text:
+        return ""
+    if "â" in text and "" in text:
+        try:
+            return text.encode("latin-1", errors="ignore").decode("utf-8", errors="ignore")
+        except Exception:
+            return text
+    return text
+
+
+def _strip_invisible(text: str) -> str:
+    return re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]", "", text)
+
+
+def _clean_store_title(text: str) -> str:
+    cleaned = _strip_invisible(_fix_mojibake(text)).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    for pat in (r"\s*App\s*-\s*App Store$", r"\s*on the App Store$", r"\s*App Store$"):
+        new_val = re.sub(pat, "", cleaned, flags=re.IGNORECASE).strip()
+        if new_val:
+            cleaned = new_val
+            break
+    return cleaned
+
+
+def _clean_store_text(text: str) -> str:
+    return _strip_invisible(_fix_mojibake(text)).strip()
+
+
 def _append_param(url: str, key: str, value: str) -> str:
     parsed = urlparse(url)
     qs = parse_qs(parsed.query, keep_blank_values=True)
@@ -374,13 +434,16 @@ def _fetch_itunes_meta(store_url: str) -> Optional[StoreMeta]:
     creator = ""
     if app_id:
         try:
-            r = requests.get(
-                "https://itunes.apple.com/lookup",
-                params={"id": app_id, "country": "us", "entity": "software"},
-                timeout=TIMEOUT,
-                headers={"User-Agent": UA},
-            )
-            if r.ok:
+            countries = (_guess_itunes_country(store_url), "us")
+            for country in countries:
+                r = requests.get(
+                    "https://itunes.apple.com/lookup",
+                    params={"id": app_id, "country": country, "entity": "software"},
+                    timeout=TIMEOUT,
+                    headers={"User-Agent": UA},
+                )
+                if not r.ok:
+                    continue
                 data = r.json()
                 if data.get("resultCount", 0) > 0:
                     res = data["results"][0]
@@ -391,11 +454,12 @@ def _fetch_itunes_meta(store_url: str) -> Optional[StoreMeta]:
                         list(res.get("screenshotUrls") or [])
                         or list(res.get("ipadScreenshotUrls") or [])
                     )
+                    break
         except Exception:
             pass
     if not screenshots or not title or not description:
         try:
-            html_txt = requests.get(store_url, headers={"User-Agent": UA}, timeout=TIMEOUT).text
+            html_txt = _fetch_html_text(store_url)
             if not title:
                 mt = re.search(r"<title>(.*?)</title>", html_txt, re.IGNORECASE | re.DOTALL)
                 if mt:
@@ -412,9 +476,9 @@ def _fetch_itunes_meta(store_url: str) -> Optional[StoreMeta]:
                 screenshots = _pick_html_screenshots(html_txt)
         except Exception:
             pass
-    title = title.strip()
-    description = description.strip()
-    creator = creator.strip()
+    title = _clean_store_title(title)
+    description = _clean_store_text(description)
+    creator = _clean_store_text(creator)
     if not title:
         return None
     return StoreMeta(title=title, description=description, screenshots=screenshots, creator=creator)
@@ -426,7 +490,8 @@ def _fetch_gp_meta(store_url: str) -> Optional[StoreMeta]:
     screenshots: List[str] = []
     creator = ""
     try:
-        html_txt = requests.get(store_url, headers={"User-Agent": UA}, timeout=TIMEOUT).text
+        html_txt = _fetch_html_text(store_url)
+        normalized_html = html_txt.replace("\\u003d", "=")
         m_title = re.search(r'<h1[^>]*><span[^>]*>([^<]+)</span>', html_txt)
         if m_title:
             title = m_title.group(1).strip()
@@ -448,6 +513,14 @@ def _fetch_gp_meta(store_url: str) -> Optional[StoreMeta]:
             link_creator = re.search(r'developer[^>]*>\s*<span>([^<]+)</span>', html_txt, re.IGNORECASE)
             if link_creator:
                 creator = link_creator.group(1)
+        if not creator:
+            dev_link = re.search(
+                r'/store/apps/dev\?id[^>"]*"[^>]*>\s*<span[^>]*>([^<]+)</span>',
+                normalized_html,
+                re.IGNORECASE,
+            )
+            if dev_link:
+                creator = dev_link.group(1)
         if not description:
             m_alt = re.search(r'itemprop="description"[^>]*>(.*?)</div>', html_txt, re.S)
             if m_alt:
@@ -455,9 +528,9 @@ def _fetch_gp_meta(store_url: str) -> Optional[StoreMeta]:
         screenshots = _pick_html_screenshots(html_txt)
     except Exception:
         return None
-    title = title.strip()
-    description = _clean_description(description)
-    creator = creator.strip()
+    title = _clean_store_title(title)
+    description = _clean_store_text(_clean_description(description))
+    creator = _clean_store_text(creator)
     if not title:
         return None
     return StoreMeta(title=title, description=description, screenshots=screenshots, creator=creator)

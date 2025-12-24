@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Button, Form, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag, message } from 'antd'
+import { useEffect, useMemo, useState } from 'react'
+import { Button, Form, Input, Modal, Popconfirm, Radio, Select, Space, Switch, Table, Tag, message } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { PlusOutlined } from '@ant-design/icons'
 import {
@@ -11,7 +11,9 @@ import {
   fetchEvaluators,
   type PipelineClass,
   type CategoryItem,
-  type Evaluator
+  type Evaluator,
+  searchUsers,
+  type WhitelistUser
 } from '../api'
 import { useAuth } from '../auth'
 
@@ -23,6 +25,8 @@ type PipelineClassFormValues = {
   categories: string[]
   evaluators: string[]
   writers: string[]
+  visibility: 'public' | 'restricted'
+  whitelist_user_ids: number[]
 }
 
 const WRITER_OPTIONS = [
@@ -53,9 +57,25 @@ export default function PipelineClassList() {
   const [modalVisible, setModalVisible] = useState(false)
   const [saving, setSaving] = useState(false)
   const [editing, setEditing] = useState<PipelineClass | null>(null)
+  const [userOptions, setUserOptions] = useState<{ value: number; label: string }[]>([])
+  const [searchingUser, setSearchingUser] = useState(false)
   const [form] = Form.useForm<PipelineClassFormValues>()
   const { user } = useAuth()
   const isAdmin = (user?.is_admin || 0) === 1
+  const mergedUserOptions = useMemo(() => {
+    const map = new Map<number, string>()
+    list.forEach((item) => {
+      ;(item.whitelist_users || []).forEach((u: WhitelistUser) => {
+        if (!u?.id) return
+        const label = `${u.name || u.email || u.id} (${u.email || u.id})`
+        map.set(u.id, label)
+      })
+    })
+    userOptions.forEach((opt) => {
+      map.set(opt.value, opt.label)
+    })
+    return Array.from(map.entries()).map(([value, label]) => ({ value, label }))
+  }, [list, userOptions])
 
   const load = async () => {
     setLoading(true)
@@ -75,6 +95,25 @@ export default function PipelineClassList() {
     load()
   }, [])
 
+  const handleUserSearch = async (keyword: string) => {
+    const q = (keyword || '').trim()
+    if (!q) return
+    setSearchingUser(true)
+    try {
+      const users = await searchUsers(q)
+      setUserOptions(
+        users.map((u) => ({
+          value: u.id,
+          label: `${u.name || u.email || u.id} (${u.email})`
+        }))
+      )
+    } catch (err) {
+      message.error(getErrorMessage(err))
+    } finally {
+      setSearchingUser(false)
+    }
+  }
+
   const openCreate = () => {
     setEditing(null)
     setModalVisible(true)
@@ -85,7 +124,9 @@ export default function PipelineClassList() {
       enabled: true,
       categories: [],
       evaluators: [],
-      writers: []
+      writers: [],
+      visibility: 'public',
+      whitelist_user_ids: []
     })
   }
 
@@ -99,7 +140,9 @@ export default function PipelineClassList() {
       enabled: item.enabled === 1,
       categories: item.categories || [],
       evaluators: item.evaluators || [],
-      writers: item.writers || []
+      writers: item.writers || [],
+      visibility: item.visibility || 'public',
+      whitelist_user_ids: (item.whitelist_user_ids || []).map((v) => Number(v)).filter((n) => Number.isFinite(n))
     })
   }
 
@@ -123,7 +166,17 @@ export default function PipelineClassList() {
     }
   }
 
+  const normalizeUserIds = (ids?: Array<string | number>) => {
+    const result: number[] = []
+    ;(ids || []).forEach((v) => {
+      const num = Number(v)
+      if (Number.isFinite(num)) result.push(num)
+    })
+    return result
+  }
+
   const handleFinish = async (values: PipelineClassFormValues) => {
+    const whitelistIds = normalizeUserIds(values.whitelist_user_ids)
     const payload = {
       key: values.key.trim(),
       label_zh: values.label_zh.trim(),
@@ -131,7 +184,9 @@ export default function PipelineClassList() {
       enabled: values.enabled ? 1 : 0,
       categories: values.categories || [],
       evaluators: values.evaluators || [],
-      writers: values.writers || []
+      writers: values.writers || [],
+      visibility: values.visibility || 'public',
+      whitelist_user_ids: whitelistIds
     }
     if (!payload.key) {
       message.error('请填写类别 key')
@@ -169,6 +224,20 @@ export default function PipelineClassList() {
       dataIndex: 'description',
       render: (v) => v || '—',
       ellipsis: true
+    },
+    {
+      title: '公开/私有',
+      dataIndex: 'visibility',
+      width: 140,
+      render: (_value, record) => {
+        const isPrivate = record.visibility === 'restricted'
+        const count = record.whitelist_count || (record.whitelist_user_ids || []).length || 0
+        return isPrivate ? (
+          <Tag color="red">{count > 0 ? `私有 · ${count} 人` : '私有'}</Tag>
+        ) : (
+          <Tag color="green">公开</Tag>
+        )
+      }
     },
     {
       title: '启用',
@@ -288,6 +357,30 @@ export default function PipelineClassList() {
           </Form.Item>
           <Form.Item name="enabled" label="启用" valuePropName="checked">
             <Switch />
+          </Form.Item>
+          <Form.Item name="visibility" label="可见性" initialValue="public">
+            <Radio.Group>
+              <Radio value="public">公开</Radio>
+              <Radio value="restricted">私有（白名单可见）</Radio>
+            </Radio.Group>
+          </Form.Item>
+          <Form.Item shouldUpdate noStyle>
+            {({ getFieldValue }) =>
+              getFieldValue('visibility') === 'restricted' ? (
+                <Form.Item name="whitelist_user_ids" label="白名单用户">
+                  <Select
+                    mode="multiple"
+                    allowClear
+                    showSearch
+                    filterOption={false}
+                    placeholder="输入 id/邮箱/昵称 搜索并添加"
+                    onSearch={handleUserSearch}
+                    loading={searchingUser}
+                    options={mergedUserOptions}
+                  />
+                </Form.Item>
+              ) : null
+            }
           </Form.Item>
           <Form.Item name="categories" label="允许来源类别">
             <Select

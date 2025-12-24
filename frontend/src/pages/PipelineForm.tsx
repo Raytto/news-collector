@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons'
-import { Alert, AutoComplete, Button, Card, Checkbox, Form, Input, InputNumber, Radio, Select, Space, Table, Tabs, Tree, Typography, message } from 'antd'
+import { Alert, AutoComplete, Button, Card, Checkbox, Collapse, Form, Input, InputNumber, Radio, Select, Slider, Space, Table, Tree, Typography, message } from 'antd'
 import { useNavigate, useParams } from 'react-router-dom'
 import { createPipeline, fetchFeishuChats, fetchOptions, fetchPipeline, fetchSources, updatePipeline } from '../api'
 import type { Evaluator, FeishuChat, MetricOption, PipelineClassOption, SourceItem } from '../api'
 import type { ColumnsType } from 'antd/es/table'
 import type { FormListFieldData } from 'antd/es/form/FormList'
+import { useAuth } from '../auth'
 
 type DeliveryKind = 'email' | 'feishu'
 
@@ -226,6 +227,12 @@ type TreeNode = {
 
 const TAB_ORDER = ['base', 'filters', 'writer', 'delivery'] as const
 type TabKey = (typeof TAB_ORDER)[number]
+const TAB_TITLES: Record<TabKey, string> = {
+  base: '基础',
+  filters: '来源',
+  writer: 'Writer',
+  delivery: '投递'
+}
 
 function collectAllKeys(treeData: TreeNode[]): string[] {
   const keys: string[] = []
@@ -243,6 +250,7 @@ function collectAllKeys(treeData: TreeNode[]): string[] {
 
 export default function PipelineForm() {
   const { id } = useParams()
+  const { user, visibility } = useAuth()
   const editing = !!id
   const [form] = Form.useForm()
   const navigate = useNavigate()
@@ -264,14 +272,28 @@ export default function PipelineForm() {
   })
   const [sources, setSources] = useState<SourceItem[]>([])
   const [deliveryKind, setDeliveryKind] = useState<DeliveryKind>('email')
-  // 保持当前选中的分页标签，避免保存后回到“基础”
-  const [activeTab, setActiveTab] = useState<TabKey>('base')
+  // 控制展示的步骤范围：初始仅显示第一步，逐步展开
+  const [maxVisibleStepIndex, setMaxVisibleStepIndex] = useState<number>(editing ? TAB_ORDER.length - 1 : 0)
   const [feishuChats, setFeishuChats] = useState<FeishuChat[]>([])
   const [fetchingFeishuChats, setFetchingFeishuChats] = useState(false)
   const [optionsReady, setOptionsReady] = useState(false)
   const [sourcesReady, setSourcesReady] = useState(false)
   const writerSnapshotRef = useRef<any>(null)
   const deliverySnapshotRef = useRef<any>(null)
+  const pipelineClassReasonMap = useMemo(() => {
+    const map = new Map<string, string>()
+    visibility?.pipeline_class?.forEach((item) => {
+      if (item?.key) map.set(item.key, item.reason)
+    })
+    return map
+  }, [visibility])
+  const evaluatorReasonMap = useMemo(() => {
+    const map = new Map<string, string>()
+    visibility?.evaluator?.forEach((item) => {
+      if (item?.key) map.set(item.key, item.reason)
+    })
+    return map
+  }, [visibility])
   const [fetchError, setFetchError] = useState<string | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
   const [treeCheckedKeys, setTreeCheckedKeys] = useState<string[]>([])
@@ -280,6 +302,12 @@ export default function PipelineForm() {
   const toAllChatValue = Form.useWatch<number | undefined>(["delivery", "to_all_chat"], form)
   const chatIdValue = Form.useWatch<string | undefined>(["delivery", "chat_id"], form)
   const filtersValue = Form.useWatch(["filters"], form)
+  const isAdmin = (user?.is_admin || 0) === 1
+  const accountEmail = useMemo(() => (typeof user?.email === 'string' ? user.email.trim() : ''), [user?.email])
+  const shouldLockEmail = useMemo(
+    () => !isAdmin && deliveryKind === 'email' && !!accountEmail,
+    [accountEmail, deliveryKind, isAdmin]
+  )
   const allowedMetricKeys = useMemo(() => {
     if (!pipelineClassIdValue) return null
     const cls = options.pipeline_classes.find((item) => Number(item.id) === Number(pipelineClassIdValue))
@@ -368,10 +396,11 @@ export default function PipelineForm() {
         bonus_entries: normalizeBonusForForm({}, { includeSuggestions: false })
       },
       delivery: {
-        to_all_chat: 1
+        to_all_chat: 1,
+        email: shouldLockEmail ? accountEmail : undefined
       }
     }),
-    [deliveryKind, metrics]
+    [accountEmail, deliveryKind, metrics, shouldLockEmail]
   )
   const pipelineClassMap = useMemo(() => {
     const map = new Map<number, PipelineClassOption>()
@@ -455,8 +484,19 @@ export default function PipelineForm() {
     })
     return map
   }, [visibleSources])
+  const categoryLabelMap = useMemo(() => {
+    const map = new Map<string, string>()
+    visibleSources.forEach((src) => {
+      const label = typeof src.category_label === 'string' ? src.category_label.trim() : ''
+      if (src.category_key && label) {
+        map.set(src.category_key, label)
+      }
+    })
+    return map
+  }, [visibleSources])
   const treeData = useMemo<TreeNode[]>(() => {
     const categoryNodes = visibleCategories.map((cat) => {
+      const categoryTitle = `${categoryLabelMap.get(cat) || cat} (${cat})`
       const children = visibleSources
         .filter((item) => item.category_key === cat)
         .map((item) => ({
@@ -464,7 +504,7 @@ export default function PipelineForm() {
           key: srcKey(item.key),
         }))
       return {
-        title: cat,
+        title: categoryTitle,
         key: catKey(cat),
         children,
       }
@@ -476,7 +516,7 @@ export default function PipelineForm() {
         children: categoryNodes,
       },
     ]
-  }, [visibleCategories, visibleSources])
+  }, [categoryLabelMap, visibleCategories, visibleSources])
   const allTreeKeys = useMemo(() => collectAllKeys(treeData), [treeData])
   useEffect(() => {
     setTreeCheckedKeys((prev) => prev.filter((key) => allTreeKeys.includes(key)))
@@ -943,6 +983,15 @@ export default function PipelineForm() {
   }, [editing, form])
 
   useEffect(() => {
+    if (!shouldLockEmail) return
+    const current = form.getFieldValue(["delivery", "email"])
+    const normalized = typeof current === 'string' ? current.trim() : ''
+    if (normalized !== accountEmail) {
+      form.setFieldValue(["delivery", "email"], accountEmail)
+    }
+  }, [accountEmail, form, shouldLockEmail])
+
+  useEffect(() => {
     if (editing) return
     if (!optionsReady || !sourcesReady) return
     setTreeCheckedKeys(allTreeKeys)
@@ -1120,6 +1169,9 @@ export default function PipelineForm() {
       if (deliveryValues && typeof deliveryValues.kind !== 'undefined') {
         delete deliveryValues.kind
       }
+      if (!isAdmin && deliveryKind === 'email' && accountEmail) {
+        deliveryValues = { ...deliveryValues, email: accountEmail }
+      }
       if (deliveryKind === 'email' && !deliveryValues?.email && deliverySnapshot?.email) {
         deliveryValues.email = deliverySnapshot.email
       }
@@ -1197,8 +1249,13 @@ export default function PipelineForm() {
     if (deliveryKind === 'email') {
       return (
         <Space direction="vertical" style={{ width: '100%' }}>
-          <Form.Item name={["delivery", "email"]} label="收件邮箱" rules={[{ required: true }]}>
-            <Input placeholder="example@domain.com" />
+          <Form.Item
+            name={["delivery", "email"]}
+            label="收件邮箱"
+            rules={[{ required: true }]}
+            extra={shouldLockEmail ? '非管理员仅可使用当前登录邮箱' : undefined}
+          >
+            <Input placeholder="example@domain.com" readOnly={shouldLockEmail} />
           </Form.Item>
         </Space>
       )
@@ -1303,18 +1360,23 @@ export default function PipelineForm() {
           </Form.Item>
         )}
         <Form.Item name={["delivery", "title_tpl"]} label="卡片标题">
-          <Input placeholder="通知" />
+          <Input placeholder="情报鸭资讯" />
         </Form.Item>
       </Space>
     )
   }
 
-  const currentTabIndex = useMemo(() => TAB_ORDER.indexOf(activeTab), [activeTab])
-  const prevTab = currentTabIndex > 0 ? TAB_ORDER[currentTabIndex - 1] : null
-  const nextTab =
-    currentTabIndex >= 0 && currentTabIndex < TAB_ORDER.length - 1
-      ? TAB_ORDER[currentTabIndex + 1]
-      : null
+  const isStepVisible = useCallback(
+    (key: TabKey) => TAB_ORDER.indexOf(key) <= maxVisibleStepIndex,
+    [maxVisibleStepIndex]
+  )
+  const currentStepIndex = Math.min(maxVisibleStepIndex, TAB_ORDER.length - 1)
+  const hasNextStep = currentStepIndex < TAB_ORDER.length - 1
+  const nextStepKey = hasNextStep ? TAB_ORDER[currentStepIndex + 1] : null
+  const handleNextStep = () => {
+    setMaxVisibleStepIndex((prev) => Math.min(prev + 1, TAB_ORDER.length - 1))
+  }
+
 
   return (
     <Form
@@ -1330,7 +1392,7 @@ export default function PipelineForm() {
         }
       }}
     >
-      <Card loading={pageLoading}>
+      <Space direction="vertical" style={{ width: '100%' }}>
         {fetchError ? (
           <Alert
             type="error"
@@ -1345,582 +1407,607 @@ export default function PipelineForm() {
             }
           />
         ) : null}
-        <Tabs
-          activeKey={activeTab}
-          onChange={(k) => setActiveTab(k as TabKey)}
-          items={[
-            {
-              key: 'base',
-              label: '基础',
-              children: (
+
+        {isStepVisible('base') && (
+          <Card title="步骤 1：基础设置" loading={pageLoading}>
+            <Space direction="vertical" style={{ width: '100%' }}>
+              <Form.Item name={["pipeline", "name"]} label="名称">
+                <Input placeholder="可留空，名称仅用于展示" />
+              </Form.Item>
+              <Form.Item
+                name={["pipeline", "pipeline_class_id"]}
+                label="管线类别"
+                rules={[{ required: true, message: '请选择管线类别' }]}
+              >
+                <Select
+                  placeholder="请选择管线类别"
+                  options={options.pipeline_classes
+                    .filter((item) => item.enabled !== 0)
+                    .map((item) => {
+                      const restricted = item.visibility === 'restricted'
+                      const label = `${item.label_zh || item.key}${restricted ? ' · 受限' : ''}`
+                      const reason = pipelineClassReasonMap.get(item.key)
+                      const suffix = restricted && reason === 'whitelist' ? '（已授权）' : ''
+                      return {
+                        value: item.id,
+                        label: `${label}${suffix}`
+                      }
+                    })}
+                />
+              </Form.Item>
+              <Form.Item name={["pipeline", "enabled"]} label="启用">
+                <Radio.Group>
+                  <Radio value={1}>启用</Radio>
+                  <Radio value={0}>停用</Radio>
+                </Radio.Group>
+              </Form.Item>
+              <Form.Item
+                name={["pipeline", "weekdays_json"]}
+                label="在以下星期早9:30左右投放"
+                tooltip="留空=不限制；全选=等价于不限制；选择为空数组=永不按星期触发（常用于临时停发）"
+              >
                 <Space direction="vertical" style={{ width: '100%' }}>
-                  <Form.Item name={["pipeline", "name"]} label="名称">
-                    <Input placeholder="可留空，名称仅用于展示" />
-                  </Form.Item>
-                  <Form.Item
-                    name={["pipeline", "pipeline_class_id"]}
-                    label="管线类别"
-                    rules={[{ required: true, message: '请选择管线类别' }]}
-                  >
-                    <Select
-                      placeholder="请选择管线类别"
-                      options={options.pipeline_classes
-                        .filter((item) => item.enabled !== 0)
-                        .map((item) => ({
-                          value: item.id,
-                          label: item.label_zh || item.key
-                        }))}
-                    />
-                  </Form.Item>
-                  <Form.Item name={["pipeline", "enabled"]} label="启用">
-                    <Radio.Group>
-                      <Radio value={1}>启用</Radio>
-                      <Radio value={0}>停用</Radio>
-                    </Radio.Group>
-                  </Form.Item>
-                  <Form.Item
-                    name={["pipeline", "weekdays_json"]}
-                    label="在以下星期早9:30左右投放"
-                    tooltip="留空=不限制；全选=等价于不限制；选择为空数组=永不按星期触发（常用于临时停发）"
-                  >
-                    <Space direction="vertical" style={{ width: '100%' }}>
-                      <Checkbox.Group
-                        options={weekdayOptions}
-                        value={Array.isArray(weekdaySelection) ? weekdaySelection : []}
-                        onChange={(vals) => {
-                          const normalized = (vals as Array<number | string>).map((v) => Number(v))
-                          setWeekdaySelection(normalized)
-                          form.setFieldValue(["pipeline", "weekdays_json"], normalized)
-                        }}
-                      />
-                      <Space size="small">
-                        <Button
-                          size="small"
-                          onClick={() => {
-                            const preset = [1, 2, 3, 4, 5]
-                            setWeekdaySelection(preset)
-                            form.setFieldValue(["pipeline", "weekdays_json"], preset)
-                          }}
-                        >
-                          仅工作日
-                        </Button>
-                        <Button
-                          size="small"
-                          onClick={() => {
-                            const preset = [6, 7]
-                            setWeekdaySelection(preset)
-                            form.setFieldValue(["pipeline", "weekdays_json"], preset)
-                          }}
-                        >
-                          仅周末
-                        </Button>
-                        <Button
-                          size="small"
-                          onClick={() => {
-                            const preset = [1, 2, 3, 4, 5, 6, 7]
-                            setWeekdaySelection(preset)
-                            form.setFieldValue(["pipeline", "weekdays_json"], preset)
-                          }}
-                        >
-                          全选
-                        </Button>
-                        <Button
-                          size="small"
-                          danger
-                          onClick={() => {
-                            const preset: number[] = []
-                            setWeekdaySelection(preset)
-                            form.setFieldValue(["pipeline", "weekdays_json"], preset)
-                          }}
-                        >
-                          清空
-                        </Button>
-                      </Space>
-                      <Typography.Text type="secondary">
-                        说明：系统按北京时区判断今天的星期；Runner 提供 --ignore-weekday 或 FORCE_RUN=1 覆盖。
-                      </Typography.Text>
-                    </Space>
-                  </Form.Item>
-                  <Form.Item name={["pipeline", "description"]} label="描述">
-                    <Input.TextArea rows={3} />
-                  </Form.Item>
-                </Space>
-              )
-            },
-            {
-              key: 'filters',
-              label: '来源',
-              children: (
-                <Space direction="vertical" style={{ width: '100%' }}>
-                  <Typography.Text type="secondary">
-                    勾选来源树：一级为“全部”，二级为类别，三级为来源。全选=all_categories=1；勾选某类别=记录到
-                    categories_json；仅勾选具体来源=include_src_json。
-                  </Typography.Text>
-                  <Tree
-                    checkable
-                    selectable={false}
-                    defaultExpandAll
-                    checkedKeys={treeCheckedKeys}
-                    onCheck={handleTreeCheck}
-                    treeData={treeData}
+                  <Checkbox.Group
+                    options={weekdayOptions}
+                    value={Array.isArray(weekdaySelection) ? weekdaySelection : []}
+                    onChange={(vals) => {
+                      const normalized = (vals as Array<number | string>).map((v) => Number(v))
+                      setWeekdaySelection(normalized)
+                      form.setFieldValue(["pipeline", "weekdays_json"], normalized)
+                    }}
                   />
+                  <Space size="small">
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        const preset = [1, 2, 3, 4, 5]
+                        setWeekdaySelection(preset)
+                        form.setFieldValue(["pipeline", "weekdays_json"], preset)
+                      }}
+                    >
+                      仅工作日
+                    </Button>
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        const preset = [6, 7]
+                        setWeekdaySelection(preset)
+                        form.setFieldValue(["pipeline", "weekdays_json"], preset)
+                      }}
+                    >
+                      仅周末
+                    </Button>
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        const preset = [1, 2, 3, 4, 5, 6, 7]
+                        setWeekdaySelection(preset)
+                        form.setFieldValue(["pipeline", "weekdays_json"], preset)
+                      }}
+                    >
+                      全选
+                    </Button>
+                    <Button
+                      size="small"
+                      danger
+                      onClick={() => {
+                        const preset: number[] = []
+                        setWeekdaySelection(preset)
+                        form.setFieldValue(["pipeline", "weekdays_json"], preset)
+                      }}
+                    >
+                      清空
+                    </Button>
+                  </Space>
+                  <Typography.Text type="secondary">
+                    说明：系统按北京时区判断今天的星期；Runner 提供 --ignore-weekday 或 FORCE_RUN=1 覆盖。
+                  </Typography.Text>
                 </Space>
-              )
-            },
-            {
-              key: 'writer',
-              label: 'Writer',
-              children: (
-                <Space direction="vertical" style={{ width: '100%' }}>
-                  <Form.Item
-                    name={["writer", "type"]}
-                    label="Writer 类型"
-                    rules={[{ required: true, message: '请选择 Writer 类型' }]}
-                  >
-                    <Select
-                      showSearch
-                      placeholder="选择 Writer 类型"
-                      options={writerTypeOptions}
-                      optionFilterProp="label"
-                    />
-                  </Form.Item>
-                  <Form.Item name={["writer", "hours"]} label="回溯小时" initialValue={24}>
-                    <InputNumber min={1} />
-                  </Form.Item>
-                  <Form.Item
-                    name={["writer", "limit_per_category_default"]}
-                    label="每类默认上限"
-                    rules={[{ required: true, message: '请输入默认每类上限' }]}
-                  >
-                    <InputNumber min={1} placeholder={CATEGORY_LIMIT_DEFAULT} />
-                  </Form.Item>
-                  <Form.Item label="每类单独上限 (可选)">
-                    <Space direction="vertical" style={{ width: '100%' }}>
-                      <Typography.Text type="secondary">覆盖默认值，为特定类别设置不同上限。</Typography.Text>
-                      <Form.List name={["writer", "limit_per_category_overrides"]}>
-                        {(fields, { add, remove }) => {
-                          const overridesValue = (limitOverrides ?? []) as LimitOverride[]
-                          const selectedCategories = new Set(
-                            overridesValue
-                              .map((entry) => (entry?.category ? String(entry.category).trim() : undefined))
-                              .filter((v): v is string => !!v)
-                          )
+              </Form.Item>
+              <Form.Item name={["pipeline", "description"]} label="管线备注（可不填）">
+                <Input.TextArea rows={3} />
+              </Form.Item>
+            </Space>
+          </Card>
+        )}
 
-                          const dataSource = fields.map((field) => ({ key: field.key, field }))
+        {isStepVisible('filters') && (
+          <Card title="步骤 2：选择想看的资讯" loading={pageLoading}>
+            <Space direction="vertical" style={{ width: '100%' }}>
+              <Typography.Text type="secondary">
+                勾选来源树：一级为“全部”，二级为类别，三级为来源。全选=all_categories=1；勾选某类别=记录到
+                categories_json；仅勾选具体来源=include_src_json。
+              </Typography.Text>
+              <Tree
+                checkable
+                selectable={false}
+                defaultExpandAll={false}
+                defaultExpandedKeys={[ROOT_NODE_KEY]}
+                checkedKeys={treeCheckedKeys}
+                onCheck={handleTreeCheck}
+                treeData={treeData}
+              />
+            </Space>
+          </Card>
+        )}
 
-                          const columns: ColumnsType<{ field: FormListFieldData }> = [
-                            {
-                              title: '类别',
-                              dataIndex: 'field',
-                              key: 'category',
-                              render: (_, { field }) => {
-                                const currentCategory =
-                                  overridesValue?.[field.name] && overridesValue?.[field.name]?.category
-                                    ? String(overridesValue?.[field.name]?.category).trim()
-                                    : undefined
-                                const usedByOthers = new Set<string>()
-                                overridesValue.forEach((entry, idx) => {
-                                  if (idx === field.name) return
-                                  const cat = entry?.category ? String(entry.category).trim() : ''
-                                  if (cat) usedByOthers.add(cat)
-                                })
-                                const categoryOptions = options.categories
-                                  .map((cat) => ({ value: cat, label: cat }))
-                                  .filter((opt) => opt.value === currentCategory || !usedByOthers.has(opt.value))
-                                if (
-                                  currentCategory &&
-                                  !categoryOptions.some((opt) => opt.value === currentCategory)
-                                ) {
-                                  categoryOptions.unshift({ value: currentCategory, label: currentCategory })
-                                }
-                                return (
-                                  <Form.Item
-                                    name={[field.name, 'category']}
-                                    fieldKey={`${field.key}-category`}
-                                    rules={[{ required: true, message: '请选择类别' }]}
-                                    style={{ marginBottom: 0 }}
-                                  >
-                                    <Select
-                                      showSearch
-                                      placeholder="选择类别"
-                                      options={categoryOptions}
-                                      style={{ minWidth: 200 }}
-                                    />
-                                  </Form.Item>
+        {isStepVisible('writer') && (
+          <Card title="步骤 3：每次看多少" loading={pageLoading}>
+            <Space direction="vertical" style={{ width: '100%' }}>
+              <Form.Item
+                name={["writer", "type"]}
+                label="Writer 类型"
+                rules={[{ required: true, message: '请选择 Writer 类型' }]}
+              >
+                <Select
+                  showSearch
+                  placeholder="选择 Writer 类型"
+                  options={writerTypeOptions}
+                  optionFilterProp="label"
+                />
+              </Form.Item>
+              <Form.Item
+                name={["writer", "hours"]}
+                label="看最新N小时的资讯（72>=N>=24）"
+                initialValue={24}
+                rules={[{ required: true, message: '请选择时间范围' }]}
+              >
+                <Slider
+                  min={24}
+                  max={72}
+                  step={1}
+                  marks={{ 24: '24h', 48: '48h', 72: '72h' }}
+                  tooltip={{ open: false }}
+                  tipFormatter={(value) => `${value}h`}
+                />
+              </Form.Item>
+              <Collapse
+                bordered={false}
+                defaultActiveKey={[]}
+                style={{ background: 'transparent', padding: 0 }}
+                items={[
+                  {
+                    key: 'advanced',
+                    label: '高级设置（可选）',
+                    children: (
+                      <Space direction="vertical" style={{ width: '100%' }} size="middle">
+                        <Form.Item
+                          name={["writer", "limit_per_category_default"]}
+                          label="每类资讯默认上限数量（单类资讯只看AI评分最高的N条）"
+                          rules={[{ required: true, message: '请输入每类默认上限' }]}
+                        >
+                          <InputNumber min={1} placeholder={CATEGORY_LIMIT_DEFAULT} />
+                        </Form.Item>
+                        <Form.Item
+                          name={["writer", "per_source_cap"]}
+                          label="每单一来源的资讯上限数量（单一来源的资讯只看AI评分最高的N条）"
+                        >
+                          <InputNumber placeholder={3} min={1} />
+                        </Form.Item>
+                        <Form.Item label="每类单独上限 (可选)">
+                          <Space direction="vertical" style={{ width: '100%' }}>
+                            <Typography.Text type="secondary">
+                              覆盖默认值，为特定类别设置不同上限。
+                            </Typography.Text>
+                            <Form.List name={["writer", "limit_per_category_overrides"]}>
+                              {(fields, { add, remove }) => {
+                                const overridesValue = (limitOverrides ?? []) as LimitOverride[]
+                                const selectedCategories = new Set(
+                                  overridesValue
+                                    .map((entry) => (entry?.category ? String(entry.category).trim() : undefined))
+                                    .filter((v): v is string => !!v)
                                 )
-                              }
-                            },
-                            {
-                              title: '上限',
-                              dataIndex: 'field',
-                              key: 'limit',
-                              width: 140,
-                              render: (_, { field }) => (
-                                <Form.Item
-                                  name={[field.name, 'limit']}
-                                  fieldKey={`${field.key}-limit`}
-                                  rules={[{ required: true, message: '请输入上限' }]}
-                                  style={{ marginBottom: 0 }}
-                                >
-                                  <InputNumber min={1} />
-                                </Form.Item>
-                              )
-                            },
-                            {
-                              title: '操作',
-                              dataIndex: 'actions',
-                              key: 'actions',
-                              align: 'center',
-                              width: 80,
-                              render: (_, { field }) => (
-                                <Button
-                                  type="text"
-                                  danger
-                                  icon={<MinusCircleOutlined />}
-                                  onClick={() => remove(field.name)}
-                                />
-                              )
-                            }
-                          ]
 
-                          const handleAddOverride = () => {
-                            const next = options.categories.find((c) => !selectedCategories.has(c))
-                            add({
-                              category: next,
-                              limit:
-                                form.getFieldValue(["writer", "limit_per_category_default"]) || CATEGORY_LIMIT_DEFAULT
-                            })
-                          }
+                                const dataSource = fields.map((field) => ({ key: field.key, field }))
 
-                          return (
-                            <Space direction="vertical" style={{ width: '100%' }} size="middle">
-                              <Table
-                                size="small"
-                                pagination={false}
-                                rowKey="key"
-                                dataSource={dataSource}
-                                columns={columns}
-                                tableLayout="fixed"
-                                locale={{ emptyText: '暂无类别上限' }}
-                              />
-                              <Button
-                                type="dashed"
-                                icon={<PlusOutlined />}
-                                onClick={handleAddOverride}
-                                style={{ width: 'fit-content' }}
-                              >
-                                添加类别上限
-                              </Button>
-                            </Space>
-                          )
-                        }}
-                      </Form.List>
-                    </Space>
-                  </Form.Item>
-                  <Form.Item name={["writer", "per_source_cap"]} label="每来源上限">
-                    <InputNumber placeholder={3} min={1} />
-                  </Form.Item>
-                  <Form.Item label="维度权重">
-                    <Space direction="vertical" style={{ width: '100%' }}>
-                      <Typography.Text type="secondary">
-                        调整取稿时的排序权重，可修改默认值或新增自定义指标。
-                      </Typography.Text>
-                      <Form.List name={["writer", "weights_entries"]}>
-                        {(fields, { add, remove }) => {
-                          const entries =
-                            (form.getFieldValue(["writer", "weights_entries"]) as WeightEntry[] | undefined) ?? []
-                          const selectedMetrics = new Set(
-                            entries
-                              .map((entry) =>
-                                entry && typeof entry.metric === 'string' && entry.metric.trim()
-                                  ? entry.metric.trim()
-                                  : undefined
-                              )
-                              .filter((key): key is string => !!key)
-                          )
-                          const availableMetrics = metrics.filter((item) => !selectedMetrics.has(item.key.trim()))
-                          const dataSource = fields.map((field) => ({ key: field.key, field }))
-                          const columns: ColumnsType<{ field: FormListFieldData }> = [
-                            {
-                              title: '指标',
-                              dataIndex: 'field',
-                              key: 'metric',
-                              render: (_, { field }) => {
-                                const rawMetric =
-                                  entries?.[field.name] && typeof entries[field.name]?.metric === 'string'
-                                    ? entries[field.name]?.metric
-                                    : undefined
-                                const currentMetric =
-                                  typeof rawMetric === 'string' && rawMetric.trim() ? rawMetric.trim() : undefined
-                                const usedByOthers = new Set<string>()
-                                entries.forEach((entry, idx) => {
-                                  if (idx === field.name) return
-                                  if (entry && typeof entry.metric === 'string' && entry.metric.trim()) {
-                                    usedByOthers.add(entry.metric.trim())
+                                const columns: ColumnsType<{ field: FormListFieldData }> = [
+                                  {
+                                    title: '类别',
+                                    dataIndex: 'field',
+                                    key: 'category',
+                                    render: (_, { field }) => {
+                                      const currentCategory =
+                                        overridesValue?.[field.name] && overridesValue?.[field.name]?.category
+                                          ? String(overridesValue?.[field.name]?.category).trim()
+                                          : undefined
+                                      const usedByOthers = new Set<string>()
+                                      overridesValue.forEach((entry, idx) => {
+                                        if (idx === field.name) return
+                                        const cat = entry?.category ? String(entry.category).trim() : ''
+                                        if (cat) usedByOthers.add(cat)
+                                      })
+                                      const categoryOptions = options.categories
+                                        .map((cat) => ({ value: cat, label: cat }))
+                                        .filter((opt) => opt.value === currentCategory || !usedByOthers.has(opt.value))
+                                      if (
+                                        currentCategory &&
+                                        !categoryOptions.some((opt) => opt.value === currentCategory)
+                                      ) {
+                                        categoryOptions.unshift({ value: currentCategory, label: currentCategory })
+                                      }
+                                      return (
+                                        <Form.Item
+                                          name={[field.name, 'category']}
+                                          fieldKey={`${field.key}-category`}
+                                          rules={[{ required: true, message: '请选择类别' }]}
+                                          style={{ marginBottom: 0 }}
+                                        >
+                                          <Select
+                                            showSearch
+                                            placeholder="选择类别"
+                                            options={categoryOptions}
+                                            style={{ minWidth: 200 }}
+                                          />
+                                        </Form.Item>
+                                      )
+                                    }
+                                  },
+                                  {
+                                    title: '上限',
+                                    dataIndex: 'field',
+                                    key: 'limit',
+                                    width: 140,
+                                    render: (_, { field }) => (
+                                      <Form.Item
+                                        name={[field.name, 'limit']}
+                                        fieldKey={`${field.key}-limit`}
+                                        rules={[{ required: true, message: '请输入上限' }]}
+                                        style={{ marginBottom: 0 }}
+                                      >
+                                        <InputNumber min={1} />
+                                      </Form.Item>
+                                    )
+                                  },
+                                  {
+                                    title: '操作',
+                                    dataIndex: 'actions',
+                                    key: 'actions',
+                                    align: 'center',
+                                    width: 80,
+                                    render: (_, { field }) => (
+                                      <Button
+                                        type="text"
+                                        danger
+                                        icon={<MinusCircleOutlined />}
+                                        onClick={() => remove(field.name)}
+                                      />
+                                    )
                                   }
-                                })
-                                const baseOptions = weightSuggestions.filter(
-                                  (option) => option.value === currentMetric || !usedByOthers.has(option.value)
-                                )
-                                const options = baseOptions.map((option) => ({
-                                  value: option.value,
-                                  label: option.label
-                                }))
-                                if (
-                                  typeof currentMetric === 'string' &&
-                                  currentMetric &&
-                                  !options.some((opt) => opt.value === currentMetric)
-                                ) {
-                                  options.unshift({ value: currentMetric, label: currentMetric })
+                                ]
+
+                                const handleAddOverride = () => {
+                                  const next = options.categories.find((c) => !selectedCategories.has(c))
+                                  add({
+                                    category: next,
+                                    limit:
+                                      form.getFieldValue(["writer", "limit_per_category_default"]) ||
+                                      CATEGORY_LIMIT_DEFAULT
+                                  })
                                 }
+
                                 return (
-                                  <Form.Item
-                                    name={[field.name, 'metric']}
-                                    fieldKey={`${field.key}-metric`}
-                                    rules={[{ required: true, message: '请选择指标' }]}
-                                    style={{ marginBottom: 0 }}
-                                  >
-                                    <Select
-                                      showSearch
-                                      optionFilterProp="label"
-                                      placeholder="请选择指标"
-                                      options={options}
-                                      style={{ minWidth: 220 }}
+                                  <Space direction="vertical" style={{ width: '100%' }} size="middle">
+                                    <Table
+                                      size="small"
+                                      pagination={false}
+                                      rowKey="key"
+                                      dataSource={dataSource}
+                                      columns={columns}
+                                      tableLayout="fixed"
+                                      locale={{ emptyText: '暂无类别上限' }}
                                     />
-                                  </Form.Item>
-                                )
-                              }
-                            },
-                            {
-                              title: '权重',
-                              dataIndex: 'field',
-                              key: 'weight',
-                              render: (_, { field }) => (
-                                <Form.Item
-                                  name={[field.name, 'weight']}
-                                  fieldKey={`${field.key}-weight`}
-                                  rules={[{ required: true, message: '请输入权重' }]}
-                                  style={{ marginBottom: 0 }}
-                                >
-                                  <InputNumber min={0} step={0.05} style={{ width: '100%' }} />
-                                </Form.Item>
-                              )
-                            },
-                            {
-                              title: '操作',
-                              dataIndex: 'actions',
-                              key: 'actions',
-                              align: 'center',
-                              width: 80,
-                              render: (_, { field }) => (
-                                <Button
-                                  type="text"
-                                  danger
-                                  icon={<MinusCircleOutlined />}
-                                  onClick={() => remove(field.name)}
-                                />
-                              )
-                            }
-                          ]
-                          const handleAddMetric = () => {
-                            const next = availableMetrics[0]
-                            if (!next) return
-                            const metricKey = typeof next.key === 'string' ? next.key.trim() : next.key
-                            add({
-                              metric: metricKey,
-                              weight: typeof next.default_weight === 'number' ? next.default_weight : 0.1
-                            })
-                          }
-                          return (
-                            <Space direction="vertical" style={{ width: '100%' }} size="middle">
-                              <Table
-                                size="small"
-                                pagination={false}
-                                rowKey="key"
-                                dataSource={dataSource}
-                                columns={columns}
-                                tableLayout="fixed"
-                                locale={{ emptyText: '暂无指标' }}
-                              />
-                              <Button
-                                type="dashed"
-                                icon={<PlusOutlined />}
-                                onClick={handleAddMetric}
-                                disabled={!availableMetrics.length}
-                                style={{ width: 'fit-content' }}
-                              >
-                                添加指标
-                              </Button>
-                            </Space>
-                          )
-                        }}
-                      </Form.List>
-                    </Space>
-                  </Form.Item>
-                  <Form.Item label="来源加权 (可选)">
-                    <Space direction="vertical" style={{ width: '100%' }}>
-                      <Typography.Text type="secondary">
-                        为特定来源加分，正数代表额外加分。
-                      </Typography.Text>
-                      <Form.List name={["writer", "bonus_entries"]}>
-                        {(fields, { add, remove }) => {
-                          const entries =
-                            (form.getFieldValue(["writer", "bonus_entries"]) as BonusEntry[] | undefined) ?? []
-                          const selectedSources = new Set(
-                            entries
-                              .map((entry) => (entry && typeof entry.source === 'string' ? entry.source.trim() : undefined))
-                              .filter((key): key is string => !!key)
-                          )
-                          const dataSource = fields.map((field) => ({ key: field.key, field }))
-                          const columns: ColumnsType<{ field: FormListFieldData }> = [
-                            {
-                              title: '来源',
-                              dataIndex: 'field',
-                              key: 'source',
-                              render: (_, { field }) => {
-                                const currentSource =
-                                  (entries?.[field.name] && typeof entries[field.name]?.source === 'string'
-                                    ? entries[field.name]?.source
-                                    : undefined) ?? undefined
-                                const usedByOthers = new Set<string>()
-                                entries.forEach((entry, idx) => {
-                                  if (idx === field.name) return
-                                  if (entry && typeof entry.source === 'string' && entry.source.trim()) {
-                                    usedByOthers.add(entry.source.trim())
-                                  }
-                                })
-                                const baseOptions = bonusSuggestions
-                                  .filter((option) => option.value === currentSource || !usedByOthers.has(option.value))
-                                  .map((option) => ({ value: option.value, label: option.label }))
-                                if (
-                                  typeof currentSource === 'string' &&
-                                  currentSource &&
-                                  !baseOptions.some((opt) => opt.value === currentSource)
-                                ) {
-                                  baseOptions.unshift({ value: currentSource, label: currentSource })
-                                }
-                                return (
-                                  <Form.Item
-                                    name={[field.name, 'source']}
-                                    fieldKey={`${field.key}-source`}
-                                    rules={[{ required: true, message: '请输入来源标识' }]}
-                                    style={{ marginBottom: 0 }}
-                                  >
-                                    <AutoComplete
-                                      options={baseOptions}
-                                      filterOption={filterAutoCompleteOption}
-                                      placeholder="openai.research"
+                                    <Button
+                                      type="dashed"
+                                      icon={<PlusOutlined />}
+                                      onClick={handleAddOverride}
+                                      style={{ width: 'fit-content' }}
                                     >
-                                      <Input placeholder="openai.research" style={{ minWidth: 200 }} />
-                                    </AutoComplete>
-                                  </Form.Item>
+                                      添加类别上限
+                                    </Button>
+                                  </Space>
                                 )
-                              }
-                            },
-                            {
-                              title: '加权',
-                              dataIndex: 'field',
-                              key: 'bonus',
-                              render: (_, { field }) => (
-                                <Form.Item
-                                  name={[field.name, 'bonus']}
-                                  fieldKey={`${field.key}-bonus`}
-                                  rules={[{ required: true, message: '请输入加权分值' }]}
-                                  style={{ marginBottom: 0 }}
-                                >
-                                  <InputNumber step={0.5} />
-                                </Form.Item>
-                              )
-                            },
-                            {
-                              title: '操作',
-                              dataIndex: 'actions',
-                              key: 'actions',
-                              align: 'center',
-                              width: 80,
-                              render: (_, { field }) => (
-                                <Button
-                                  type="text"
-                                  danger
-                                  icon={<MinusCircleOutlined />}
-                                  onClick={() => remove(field.name)}
-                                />
-                              )
-                            }
-                          ]
-                          const handleAddSource = () => {
-                            const suggestion = bonusSuggestions.find((item) => !selectedSources.has(item.value))
-                            if (suggestion) {
-                              const defaultBonus = DEFAULT_BONUS_VALUES[suggestion.value] ?? 1
-                              add({ source: suggestion.value, bonus: defaultBonus })
-                            } else {
-                              add({ bonus: 1 })
-                            }
-                          }
-                          return (
-                            <Space direction="vertical" style={{ width: '100%' }} size="middle">
-                              <Table
-                                size="small"
-                                pagination={false}
-                                rowKey="key"
-                                dataSource={dataSource}
-                                columns={columns}
-                                tableLayout="fixed"
-                                locale={{ emptyText: '暂无来源' }}
-                              />
-                              <Button
-                                type="dashed"
-                                icon={<PlusOutlined />}
-                                onClick={handleAddSource}
-                                style={{ width: 'fit-content' }}
-                              >
-                                添加来源
-                              </Button>
-                            </Space>
-                          )
-                        }}
-                      </Form.List>
-                    </Space>
-                  </Form.Item>
-                </Space>
-              )
-            },
-            {
-              key: 'delivery',
-              label: '投递',
-              children: (
-                <Space direction="vertical" style={{ width: '100%' }}>
-                  <Radio.Group value={deliveryKind} onChange={(e) => setDeliveryKind(e.target.value)}>
-                    <Radio value="email">Email</Radio>
-                    <Radio value="feishu">Feishu</Radio>
-                  </Radio.Group>
-                  {renderDeliveryFields()}
-                </Space>
-              )
-            }
-          ]}
-        />
-      </Card>
+                              }}
+                            </Form.List>
+                          </Space>
+                        </Form.Item>
+                        <Form.Item label="维度权重">
+                          <Space direction="vertical" style={{ width: '100%' }}>
+                            <Typography.Text type="secondary">
+                              调整取稿时的排序权重，可修改默认值或新增自定义指标。
+                            </Typography.Text>
+                            <Form.List name={["writer", "weights_entries"]}>
+                              {(fields, { add, remove }) => {
+                                const entries =
+                                  (form.getFieldValue(["writer", "weights_entries"]) as WeightEntry[] | undefined) ?? []
+                                const selectedMetrics = new Set(
+                                  entries
+                                    .map((entry) =>
+                                      entry && typeof entry.metric === 'string' && entry.metric.trim()
+                                        ? entry.metric.trim()
+                                        : undefined
+                                    )
+                                    .filter((key): key is string => !!key)
+                                )
+                                const availableMetrics = metrics.filter((item) => !selectedMetrics.has(item.key.trim()))
+                                const dataSource = fields.map((field) => ({ key: field.key, field }))
+                                const columns: ColumnsType<{ field: FormListFieldData }> = [
+                                  {
+                                    title: '指标',
+                                    dataIndex: 'field',
+                                    key: 'metric',
+                                    render: (_, { field }) => {
+                                      const rawMetric =
+                                        entries?.[field.name] && typeof entries[field.name]?.metric === 'string'
+                                          ? entries[field.name]?.metric
+                                          : undefined
+                                      const currentMetric =
+                                        typeof rawMetric === 'string' && rawMetric.trim() ? rawMetric.trim() : undefined
+                                      const usedByOthers = new Set<string>()
+                                      entries.forEach((entry, idx) => {
+                                        if (idx === field.name) return
+                                        if (entry && typeof entry.metric === 'string' && entry.metric.trim()) {
+                                          usedByOthers.add(entry.metric.trim())
+                                        }
+                                      })
+                                      const baseOptions = weightSuggestions.filter(
+                                        (option) => option.value === currentMetric || !usedByOthers.has(option.value)
+                                      )
+                                      const options = baseOptions.map((option) => ({
+                                        value: option.value,
+                                        label: option.label
+                                      }))
+                                      if (
+                                        typeof currentMetric === 'string' &&
+                                        currentMetric &&
+                                        !options.some((opt) => opt.value === currentMetric)
+                                      ) {
+                                        options.unshift({ value: currentMetric, label: currentMetric })
+                                      }
+                                      return (
+                                        <Form.Item
+                                          name={[field.name, 'metric']}
+                                          fieldKey={`${field.key}-metric`}
+                                          rules={[{ required: true, message: '请选择指标' }]}
+                                          style={{ marginBottom: 0 }}
+                                        >
+                                          <Select
+                                            showSearch
+                                            optionFilterProp="label"
+                                            placeholder="请选择指标"
+                                            options={options}
+                                            style={{ minWidth: 220 }}
+                                          />
+                                        </Form.Item>
+                                      )
+                                    }
+                                  },
+                                  {
+                                    title: '权重',
+                                    dataIndex: 'field',
+                                    key: 'weight',
+                                    render: (_, { field }) => (
+                                      <Form.Item
+                                        name={[field.name, 'weight']}
+                                        fieldKey={`${field.key}-weight`}
+                                        rules={[{ required: true, message: '请输入权重' }]}
+                                        style={{ marginBottom: 0 }}
+                                      >
+                                        <InputNumber min={0} step={0.05} style={{ width: '100%' }} />
+                                      </Form.Item>
+                                    )
+                                  },
+                                  {
+                                    title: '操作',
+                                    dataIndex: 'actions',
+                                    key: 'actions',
+                                    align: 'center',
+                                    width: 80,
+                                    render: (_, { field }) => (
+                                      <Button
+                                        type="text"
+                                        danger
+                                        icon={<MinusCircleOutlined />}
+                                        onClick={() => remove(field.name)}
+                                      />
+                                    )
+                                  }
+                                ]
+                                const handleAddMetric = () => {
+                                  const next = availableMetrics[0]
+                                  if (!next) return
+                                  const metricKey = typeof next.key === 'string' ? next.key.trim() : next.key
+                                  add({
+                                    metric: metricKey,
+                                    weight: typeof next.default_weight === 'number' ? next.default_weight : 0.1
+                                  })
+                                }
+                                return (
+                                  <Space direction="vertical" style={{ width: '100%' }} size="middle">
+                                    <Table
+                                      size="small"
+                                      pagination={false}
+                                      rowKey="key"
+                                      dataSource={dataSource}
+                                      columns={columns}
+                                      tableLayout="fixed"
+                                      locale={{ emptyText: '暂无指标' }}
+                                    />
+                                    <Button
+                                      type="dashed"
+                                      icon={<PlusOutlined />}
+                                      onClick={handleAddMetric}
+                                      disabled={!availableMetrics.length}
+                                      style={{ width: 'fit-content' }}
+                                    >
+                                      添加指标
+                                    </Button>
+                                  </Space>
+                                )
+                              }}
+                            </Form.List>
+                          </Space>
+                        </Form.Item>
+                        <Form.Item label="来源加权 (可选)">
+                          <Space direction="vertical" style={{ width: '100%' }}>
+                            <Typography.Text type="secondary">
+                              为特定来源加分，正数代表额外加分。
+                            </Typography.Text>
+                            <Form.List name={["writer", "bonus_entries"]}>
+                              {(fields, { add, remove }) => {
+                                const entries =
+                                  (form.getFieldValue(["writer", "bonus_entries"]) as BonusEntry[] | undefined) ?? []
+                                const selectedSources = new Set(
+                                  entries
+                                    .map((entry) =>
+                                      entry && typeof entry.source === 'string' ? entry.source.trim() : undefined
+                                    )
+                                    .filter((key): key is string => !!key)
+                                )
+                                const dataSource = fields.map((field) => ({ key: field.key, field }))
+                                const columns: ColumnsType<{ field: FormListFieldData }> = [
+                                  {
+                                    title: '来源',
+                                    dataIndex: 'field',
+                                    key: 'source',
+                                    render: (_, { field }) => {
+                                      const currentSource =
+                                        (entries?.[field.name] && typeof entries[field.name]?.source === 'string'
+                                          ? entries[field.name]?.source
+                                          : undefined) ?? undefined
+                                      const usedByOthers = new Set<string>()
+                                      entries.forEach((entry, idx) => {
+                                        if (idx === field.name) return
+                                        if (entry && typeof entry.source === 'string' && entry.source.trim()) {
+                                          usedByOthers.add(entry.source.trim())
+                                        }
+                                      })
+                                      const baseOptions = bonusSuggestions
+                                        .filter((option) => option.value === currentSource || !usedByOthers.has(option.value))
+                                        .map((option) => ({ value: option.value, label: option.label }))
+                                      if (
+                                        typeof currentSource === 'string' &&
+                                        currentSource &&
+                                        !baseOptions.some((opt) => opt.value === currentSource)
+                                      ) {
+                                        baseOptions.unshift({ value: currentSource, label: currentSource })
+                                      }
+                                      return (
+                                        <Form.Item
+                                          name={[field.name, 'source']}
+                                          fieldKey={`${field.key}-source`}
+                                          rules={[{ required: true, message: '请输入来源标识' }]}
+                                          style={{ marginBottom: 0 }}
+                                        >
+                                          <AutoComplete
+                                            options={baseOptions}
+                                            filterOption={filterAutoCompleteOption}
+                                            placeholder="openai.research"
+                                          >
+                                            <Input placeholder="openai.research" style={{ minWidth: 200 }} />
+                                          </AutoComplete>
+                                        </Form.Item>
+                                      )
+                                    }
+                                  },
+                                  {
+                                    title: '加权',
+                                    dataIndex: 'field',
+                                    key: 'bonus',
+                                    render: (_, { field }) => (
+                                      <Form.Item
+                                        name={[field.name, 'bonus']}
+                                        fieldKey={`${field.key}-bonus`}
+                                        rules={[{ required: true, message: '请输入加权分值' }]}
+                                        style={{ marginBottom: 0 }}
+                                      >
+                                        <InputNumber step={0.5} />
+                                      </Form.Item>
+                                    )
+                                  },
+                                  {
+                                    title: '操作',
+                                    dataIndex: 'actions',
+                                    key: 'actions',
+                                    align: 'center',
+                                    width: 80,
+                                    render: (_, { field }) => (
+                                      <Button
+                                        type="text"
+                                        danger
+                                        icon={<MinusCircleOutlined />}
+                                        onClick={() => remove(field.name)}
+                                      />
+                                    )
+                                  }
+                                ]
+                                const handleAddSource = () => {
+                                  const suggestion = bonusSuggestions.find((item) => !selectedSources.has(item.value))
+                                  if (suggestion) {
+                                    const defaultBonus = DEFAULT_BONUS_VALUES[suggestion.value] ?? 1
+                                    add({ source: suggestion.value, bonus: defaultBonus })
+                                  } else {
+                                    add({ bonus: 1 })
+                                  }
+                                }
+                                return (
+                                  <Space direction="vertical" style={{ width: '100%' }} size="middle">
+                                    <Table
+                                      size="small"
+                                      pagination={false}
+                                      rowKey="key"
+                                      dataSource={dataSource}
+                                      columns={columns}
+                                      tableLayout="fixed"
+                                      locale={{ emptyText: '暂无来源' }}
+                                    />
+                                    <Button
+                                      type="dashed"
+                                      icon={<PlusOutlined />}
+                                      onClick={handleAddSource}
+                                      style={{ width: 'fit-content' }}
+                                    >
+                                      添加来源
+                                    </Button>
+                                  </Space>
+                                )
+                              }}
+                            </Form.List>
+                          </Space>
+                        </Form.Item>
+                      </Space>
+                    )
+                  }
+                ]}
+              />
+            </Space>
+          </Card>
+        )}
+
+        {isStepVisible('delivery') && (
+          <Card title="步骤 4：投递" loading={pageLoading}>
+            <Space direction="vertical" style={{ width: '100%' }}>
+              <Radio.Group value={deliveryKind} onChange={(e) => setDeliveryKind(e.target.value)}>
+                <Radio value="email">Email</Radio>
+                <Radio value="feishu">Feishu</Radio>
+              </Radio.Group>
+              {renderDeliveryFields()}
+            </Space>
+          </Card>
+        )}
+      </Space>
       <Space style={{ marginTop: 16 }}>
-        {prevTab ? (
-          <Button onClick={() => setActiveTab(prevTab)} disabled={actionsDisabled}>
-            上一项
-          </Button>
-        ) : null}
-        {editing ? (
-          <Button type="primary" onClick={onSubmit} loading={loading} disabled={actionsDisabled}>
-            保存
-          </Button>
-        ) : nextTab ? (
-          <Button type="primary" onClick={() => setActiveTab(nextTab)} disabled={actionsDisabled}>
-            下一项
+        {hasNextStep ? (
+          <Button type="primary" onClick={handleNextStep} disabled={actionsDisabled}>
+            下一步：{nextStepKey ? TAB_TITLES[nextStepKey] : ''}
           </Button>
         ) : (
           <Button type="primary" onClick={onSubmit} loading={loading} disabled={actionsDisabled}>
-            创建
+            {editing ? '保存' : '创建'}
           </Button>
         )}
-        <Button onClick={() => navigate('/')}>取消</Button>
+        <Button onClick={() => navigate('/')} disabled={loading}>
+          取消
+        </Button>
       </Space>
     </Form>
   )

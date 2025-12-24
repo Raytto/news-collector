@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Modal, Popconfirm, Progress, Space, Steps, Switch, Table, Tag, message } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { PlusOutlined } from '@ant-design/icons'
@@ -8,9 +8,11 @@ import {
   deletePipeline,
   fetchPipeline,
   fetchPipelines,
+  fetchPipelineProgress,
   pushPipelineNow,
   updatePipeline,
-  type PipelineListItem
+  type PipelineListItem,
+  type PipelineProgressStage
 } from '../api'
 import { useAuth } from '../auth'
 
@@ -21,9 +23,12 @@ const PUSH_STAGES = [
   { key: 'deliver', label: '发送', threshold: 100 }
 ]
 
-export default function PipelineList() {
+type PipelineViewMode = 'mine' | 'all'
+
+export default function PipelineList({ mode = 'mine' }: { mode?: PipelineViewMode }) {
   const { user } = useAuth()
   const isAdmin = (user?.is_admin || 0) === 1
+  const viewMode: PipelineViewMode = mode === 'all' ? 'all' : 'mine'
   const [list, setList] = useState<PipelineListItem[]>([])
   const [loading, setLoading] = useState(false)
   const [pushingId, setPushingId] = useState<number | null>(null)
@@ -31,20 +36,32 @@ export default function PipelineList() {
   const [cooling, setCooling] = useState<Record<number, number>>({})
   const [pushProgress, setPushProgress] = useState<{
     visible: boolean
+    pipelineId: number | null
     pipelineName: string
     percent: number
     stageIndex: number
     status: 'active' | 'success' | 'exception'
     error: string
+    runId?: string | null
+    stages?: PipelineProgressStage[]
   }>({
     visible: false,
+    pipelineId: null,
     pipelineName: '',
     percent: 0,
     stageIndex: 0,
     status: 'active',
-    error: ''
+    error: '',
+    runId: null,
+    stages: PUSH_STAGES.map((stage) => ({
+      key: stage.key,
+      label: stage.label,
+      status: 'waiting',
+      progress: 0
+    }))
   })
-  const progressTimer = useRef<number | null>(null)
+  const progressPoller = useRef<number | null>(null)
+  const currentRunId = useRef<string | null>(null)
   const navigate = useNavigate()
 
   const load = useCallback(async () => {
@@ -66,75 +83,168 @@ export default function PipelineList() {
 
   useEffect(
     () => () => {
-      if (progressTimer.current) {
-        window.clearInterval(progressTimer.current)
+      if (progressPoller.current) {
+        window.clearInterval(progressPoller.current)
       }
     },
     []
   )
 
-  const stageIndexFromPercent = (percent: number) => {
-    for (let i = 0; i < PUSH_STAGES.length; i += 1) {
-      if (percent < PUSH_STAGES[i].threshold) return i
-    }
-    return PUSH_STAGES.length - 1
-  }
-
-  const clearProgressTimer = () => {
-    if (progressTimer.current) {
-      window.clearInterval(progressTimer.current)
-      progressTimer.current = null
+  const clearProgressPoller = () => {
+    if (progressPoller.current) {
+      window.clearInterval(progressPoller.current)
+      progressPoller.current = null
     }
   }
 
-  const startPushProgress = (name: string) => {
-    clearProgressTimer()
+  const resetProgressState = (pipelineId: number, pipelineName: string) => {
+    currentRunId.current = null
     setPushProgress({
       visible: true,
-      pipelineName: name,
-      percent: 6,
+      pipelineId,
+      pipelineName,
+      percent: 0,
       stageIndex: 0,
       status: 'active',
-      error: ''
+      error: '',
+      runId: null,
+      stages: PUSH_STAGES.map((stage) => ({
+        key: stage.key,
+        label: stage.label,
+        status: 'waiting',
+        progress: 0
+      }))
     })
-    progressTimer.current = window.setInterval(() => {
-      setPushProgress((prev) => {
-        if (!prev.visible || prev.status !== 'active') return prev
-        const increment = Math.random() * 6 + 2
-        const nextPercent = Math.min(prev.percent + increment, 92)
-        return {
-          ...prev,
-          percent: nextPercent,
-          stageIndex: stageIndexFromPercent(nextPercent)
-        }
-      })
-    }, 700)
   }
 
-  const finishPushProgress = (ok: boolean, errorMsg?: string) => {
-    clearProgressTimer()
-    setPushProgress((prev) => {
-      const finalPercent = ok ? 100 : Math.max(prev.percent, 45)
-      const finalStage = ok ? PUSH_STAGES.length - 1 : stageIndexFromPercent(finalPercent)
-      return {
-        ...prev,
-        percent: finalPercent,
-        stageIndex: finalStage,
-        status: ok ? 'success' : 'exception',
-        error: errorMsg || ''
+  const updateProgressFromServer = useCallback(
+    async (pipelineId: number, runId?: string | null) => {
+      try {
+        const data = await fetchPipelineProgress(pipelineId, runId || undefined)
+        if (!data) return
+        if (data.run_id) {
+          currentRunId.current = data.run_id
+        }
+        const mappedStatus: 'active' | 'success' | 'exception' =
+          data.status === 'failed'
+            ? 'exception'
+            : data.status === 'success'
+            ? 'success'
+            : 'active'
+        const percent = Math.round(Math.max(0, Math.min(100, (data.overall_percent ?? 0) * 100)))
+        const stageIndex = data.stage_index ?? 0
+        const nextStages =
+          data.stages?.map((stage) => ({
+            key: stage.key,
+            label: stage.label,
+            status: stage.status,
+            progress: stage.progress ?? 0,
+            total: stage.total,
+            done: stage.done,
+            skipped: stage.skipped,
+            message: stage.message
+          })) ||
+          PUSH_STAGES.map((stage) => ({
+            key: stage.key,
+            label: stage.label,
+            status: 'waiting',
+            progress: 0
+          }))
+        setPushProgress((prev) => ({
+          ...prev,
+          visible: true,
+          pipelineId,
+          pipelineName: data.pipeline_name || prev.pipelineName,
+          runId: data.run_id || prev.runId,
+          percent: mappedStatus === 'success' ? 100 : percent,
+          stageIndex,
+          status: mappedStatus,
+          error: data.message || '',
+          stages: nextStages
+        }))
+        if (mappedStatus !== 'active') {
+          clearProgressPoller()
+          if (mappedStatus === 'success') {
+            window.setTimeout(() => {
+              setPushProgress((prev) => ({ ...prev, visible: false }))
+            }, 1200)
+          }
+        }
+      } catch (err) {
+        // Keep last known progress on polling errors
       }
-    })
-    if (ok) {
-      window.setTimeout(() => {
-        setPushProgress((prev) => ({ ...prev, visible: false }))
-      }, 1400)
-    }
-  }
+    },
+    []
+  )
+
+  const startProgressPolling = useCallback(
+    (pipelineId: number, runId?: string | null) => {
+      clearProgressPoller()
+      updateProgressFromServer(pipelineId, runId)
+      progressPoller.current = window.setInterval(() => {
+        updateProgressFromServer(pipelineId, currentRunId.current || runId || undefined)
+      }, 1200)
+    },
+    [updateProgressFromServer]
+  )
+
+  const visibleList = useMemo(() => {
+    if (!isAdmin || viewMode === 'all') return list
+    const uid = user?.id
+    if (!uid) return []
+    return list.filter((item) => item.owner_user_id === uid)
+  }, [isAdmin, list, user?.id, viewMode])
 
   const closeProgressModal = () => {
-    clearProgressTimer()
+    clearProgressPoller()
     setPushProgress((prev) => ({ ...prev, visible: false }))
   }
+
+  const stageItems = useMemo(() => {
+    if (pushProgress.stages && pushProgress.stages.length > 0) {
+      return pushProgress.stages
+    }
+    return PUSH_STAGES.map((stage) => ({
+      key: stage.key,
+      label: stage.label,
+      status: 'waiting',
+      progress: 0
+    }))
+  }, [pushProgress.stages])
+
+  const stepItems = useMemo(
+    () =>
+      stageItems.map((stage, idx) => {
+        const statusForStep =
+          stage.status === 'failed'
+            ? 'error'
+            : pushProgress.status === 'exception' && idx === pushProgress.stageIndex
+            ? 'error'
+            : stage.status === 'done'
+            ? 'finish'
+            : stage.status === 'running'
+            ? 'process'
+            : idx < pushProgress.stageIndex
+            ? 'finish'
+            : 'wait'
+        const descParts: string[] = []
+        if (typeof stage.total === 'number') {
+          const doneVal = stage.done ?? 0
+          const skippedVal = stage.skipped ?? 0
+          const skippedText = skippedVal ? ` (含跳过${skippedVal})` : ''
+          descParts.push(`${doneVal}/${stage.total}${skippedText}`)
+        }
+        if (stage.message) {
+          descParts.push(stage.message)
+        }
+        return {
+          title: stage.label,
+          status: statusForStep,
+          description: descParts.join(' | ') || undefined
+        }
+      }),
+    [pushProgress.stageIndex, pushProgress.status, stageItems]
+  )
 
   const onToggleDebug = async (item: PipelineListItem, enabled: boolean) => {
     try {
@@ -177,7 +287,8 @@ export default function PipelineList() {
 
   const onPushNow = async (item: PipelineListItem) => {
     setPushingId(item.id)
-    startPushProgress(item.name)
+    resetProgressState(item.id, item.name)
+    startProgressPolling(item.id, null)
     try {
       const res = await pushPipelineNow(item.id)
       const cooldownMs = Math.max((res?.cooldown_seconds ?? 10) * 1000, 0)
@@ -190,10 +301,19 @@ export default function PipelineList() {
           return next
         })
       }, cooldownMs)
-      finishPushProgress(true)
+      if (res?.run_id) {
+        currentRunId.current = res.run_id
+        setPushProgress((prev) => ({ ...prev, runId: res.run_id }))
+        startProgressPolling(item.id, res.run_id)
+      }
     } catch (e: any) {
       const detail = e?.response?.data?.detail
-      finishPushProgress(false, detail || '触发失败')
+      clearProgressPoller()
+      setPushProgress((prev) => ({
+        ...prev,
+        status: 'exception',
+        error: detail || '触发失败'
+      }))
       message.error(detail || '触发失败')
     } finally {
       setPushingId(null)
@@ -345,8 +465,10 @@ export default function PipelineList() {
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
         <div>
-          <div style={{ fontSize: 18, fontWeight: 500 }}>我的推送</div>
-          <div style={{ color: '#6b7280', marginTop: 4 }}>启用后将每天9:30自动推送</div>
+          <div style={{ fontSize: 18, fontWeight: 500 }}>{viewMode === 'all' ? '所有推送' : '我的推送'}</div>
+          <div style={{ color: '#6b7280', marginTop: 4 }}>
+            {viewMode === 'all' ? '查看并管理全部推送管线' : '启用后将每天9:30自动推送'}
+          </div>
         </div>
         <Button type="primary" icon={<PlusOutlined />} onClick={() => navigate('/new')}>
           新建推送
@@ -355,7 +477,7 @@ export default function PipelineList() {
       <Table
         rowKey="id"
         columns={columns}
-        dataSource={list}
+        dataSource={visibleList}
         loading={loading}
         pagination={{ pageSize: 20 }}
         locale={{
@@ -392,26 +514,10 @@ export default function PipelineList() {
         />
         <Steps
           size="small"
-          current={pushProgress.stageIndex}
-          items={PUSH_STAGES.map((stage, idx) => ({
-            title: stage.label,
-            status:
-              pushProgress.status === 'exception'
-                ? idx === pushProgress.stageIndex
-                  ? 'error'
-                  : idx < pushProgress.stageIndex
-                  ? 'finish'
-                  : 'wait'
-                : pushProgress.status === 'success'
-                ? 'finish'
-                : idx < pushProgress.stageIndex
-                ? 'finish'
-                : idx === pushProgress.stageIndex
-                ? 'process'
-                : 'wait'
-          }))}
+          current={Math.min(pushProgress.stageIndex, stepItems.length - 1)}
+          items={stepItems}
         />
-        <div style={{ marginTop: 14, color: '#6b7280' }}>执行进度为预计过程，后台将依次完成上述步骤。</div>
+        <div style={{ marginTop: 14, color: '#6b7280' }}>执行进度由后台实时计算，按步骤依次推进。</div>
         {pushProgress.status === 'exception' && (
           <div style={{ marginTop: 8, color: '#b91c1c' }}>{pushProgress.error || '推送触发失败，请稍后重试。'}</div>
         )}

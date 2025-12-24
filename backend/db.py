@@ -262,6 +262,33 @@ WHERE consumed_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_auth_codes_lookup
   ON auth_email_codes (email, purpose, expires_at);
+
+-- 资源可见性与白名单
+CREATE TABLE IF NOT EXISTS resource_visibility_rules (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  resource_type   TEXT NOT NULL,   -- 'pipeline_class' | 'evaluator' | 'writer_type'
+  resource_key    TEXT NOT NULL,
+  visibility      TEXT NOT NULL DEFAULT 'public', -- 'public' | 'restricted'
+  memo            TEXT,
+  created_by      INTEGER,
+  updated_by      INTEGER,
+  created_at      TEXT DEFAULT CURRENT_TIMESTAMP,
+  updated_at      TEXT DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(resource_type, resource_key)
+);
+
+CREATE TABLE IF NOT EXISTS resource_visibility_users (
+  rule_id     INTEGER NOT NULL,
+  user_id     INTEGER NOT NULL,
+  created_at  TEXT DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (rule_id, user_id),
+  FOREIGN KEY (rule_id) REFERENCES resource_visibility_rules(id),
+  FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rvr_resource ON resource_visibility_rules (resource_type, resource_key);
+CREATE INDEX IF NOT EXISTS idx_rvr_visibility ON resource_visibility_rules (visibility);
+CREATE INDEX IF NOT EXISTS idx_rvu_user ON resource_visibility_users (user_id);
 """
 
 # Defaults aligned with writers (email_writer.py / feishu_writer.py)
@@ -293,7 +320,34 @@ DEFAULT_SOURCE_BONUS: Dict[str, float] = {
     "qbitai-zhiku": 2.0,
 }
 
+DEFAULT_EVALUATOR_KEY = "news_evaluator"
+DEFAULT_WRITER_TYPES: tuple[str, ...] = (
+    "email_news",
+    "feishu_news",
+    "feishu_legou_game",
+    "feishu_md",
+    "info_html",
+)
+
+RESTRICTED_DEFAULTS: tuple[tuple[str, str], ...] = (
+    ("pipeline_class", "legou_minigame"),
+    ("pipeline_class", "rok_minigame"),
+    ("evaluator", "legou_minigame_evaluator"),
+    ("evaluator", "rok_minigame_evaluator"),
+    ("writer_type", "feishu_legou_game"),
+)
+
 _MISSING = object()
+DEFAULT_INFO_SEARCH_FIELDS: tuple[str, ...] = ("title", "link")
+INFO_SEARCH_FIELD_MAP: dict[str, str] = {
+    "title": "i.title",
+    "link": "i.link",
+    "detail": "i.detail",
+    "ai_summary": "r.ai_summary",
+    "ai_summary_long": "r.ai_summary_long",
+    "ai_comment": "r.ai_comment",
+    "ai_key_concepts": "r.ai_key_concepts",
+}
 
 
 def _get_env_bool(key: str, default: bool = False) -> bool:
@@ -302,10 +356,746 @@ def _get_env_bool(key: str, default: bool = False) -> bool:
         return default
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> list[tuple]:
+    try:
+        return conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def _pk_columns(rows: list[tuple]) -> list[str]:
+    return [str(row[1]) for row in rows if len(row) >= 6 and int(row[5] or 0) > 0]
+
+
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return any(str(row[1]) == column for row in _table_columns(conn, table))
+
+
+def _ensure_score_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_info_ai_scores_info_eval
+        ON info_ai_scores (info_id, evaluator_key)
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_info_ai_scores_eval_metric
+        ON info_ai_scores (evaluator_key, metric_id)
+        """
+    )
+
+
+def _ensure_review_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_info_ai_review_info_eval ON info_ai_review (info_id, evaluator_key)"
+    )
+
+
+def _ensure_visibility_tables(conn: sqlite3.Connection) -> None:
+    """Create visibility tables when missing (idempotent for existing deployments)."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS resource_visibility_rules (
+          id              INTEGER PRIMARY KEY AUTOINCREMENT,
+          resource_type   TEXT NOT NULL,
+          resource_key    TEXT NOT NULL,
+          visibility      TEXT NOT NULL DEFAULT 'public',
+          memo            TEXT,
+          created_by      INTEGER,
+          updated_by      INTEGER,
+          created_at      TEXT DEFAULT CURRENT_TIMESTAMP,
+          updated_at      TEXT DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(resource_type, resource_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS resource_visibility_users (
+          rule_id     INTEGER NOT NULL,
+          user_id     INTEGER NOT NULL,
+          created_at  TEXT DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (rule_id, user_id),
+          FOREIGN KEY (rule_id) REFERENCES resource_visibility_rules(id),
+          FOREIGN KEY (user_id) REFERENCES users(id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_rvr_resource ON resource_visibility_rules (resource_type, resource_key);
+        CREATE INDEX IF NOT EXISTS idx_rvr_visibility ON resource_visibility_rules (visibility);
+        CREATE INDEX IF NOT EXISTS idx_rvu_user ON resource_visibility_users (user_id);
+        """
+    )
+    conn.commit()
+
+
+def _known_writer_types(conn: sqlite3.Connection) -> list[str]:
+    """Return a deduped list of writer types observed in pipeline_class_writers/pipeline_writers or defaults."""
+    values: set[str] = set(DEFAULT_WRITER_TYPES)
+    try:
+        rows = conn.execute("SELECT DISTINCT writer_type FROM pipeline_class_writers").fetchall()
+        for row in rows:
+            val = str(row[0] or "").strip()
+            if val:
+                values.add(val)
+    except Exception:
+        pass
+    try:
+        rows = conn.execute("SELECT DISTINCT type FROM pipeline_writers").fetchall()
+        for row in rows:
+            val = str(row[0] or "").strip()
+            if val:
+                values.add(val)
+    except Exception:
+        pass
+    return sorted(values)
+
+
+def _normalize_visibility_value(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    if text in {"restricted", "private", "limit", "limited"}:
+        return "restricted"
+    return "public"
+
+
+def _normalize_user_ids(raw: Any) -> list[int]:
+    if raw is None:
+        return []
+    result: list[int] = []
+    seen: set[int] = set()
+    items: Iterable[Any]
+    if isinstance(raw, (list, tuple, set)):
+        items = raw
+    else:
+        items = [raw]
+    for item in items:
+        try:
+            uid = int(item)
+        except (TypeError, ValueError):
+            continue
+        if uid < 0 or uid in seen:
+            continue
+        seen.add(uid)
+        result.append(uid)
+    return result
+
+
+def _load_visibility_maps(conn: sqlite3.Connection) -> tuple[dict[tuple[str, str], dict], dict[int, set[int]], dict[int, list[dict]]]:
+    """Load rules + whitelist for quick lookups.
+
+    Returns:
+        rules: {(resource_type, resource_key) -> {id, visibility, memo, created_by, updated_by, created_at, updated_at}}
+        whitelist_map: {rule_id -> set(user_id)}
+        whitelist_detail: {rule_id -> [{id, email, name}]}
+    """
+    rule_rows = conn.execute(
+        """
+        SELECT id, resource_type, resource_key, visibility, memo, created_by, updated_by, created_at, updated_at
+        FROM resource_visibility_rules
+        """
+    ).fetchall()
+    rules: dict[tuple[str, str], dict] = {}
+    for row in rule_rows:
+        rtype = str(row["resource_type"] or "").strip()
+        rkey = str(row["resource_key"] or "").strip()
+        if not rtype or not rkey:
+            continue
+        rules[(rtype, rkey)] = {
+            "id": int(row["id"]),
+            "visibility": _normalize_visibility_value(row["visibility"]),
+            "memo": row["memo"],
+            "created_by": row["created_by"],
+            "updated_by": row["updated_by"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+    whitelist_map: dict[int, set[int]] = {}
+    whitelist_detail: dict[int, list[dict]] = {}
+    wl_rows = conn.execute(
+        """
+        SELECT uvr.rule_id, uvr.user_id, u.email, u.name
+        FROM resource_visibility_users AS uvr
+        LEFT JOIN users AS u ON u.id = uvr.user_id
+        """
+    ).fetchall()
+    for row in wl_rows:
+        rid = int(row["rule_id"])
+        uid = int(row["user_id"])
+        whitelist_map.setdefault(rid, set()).add(uid)
+        whitelist_detail.setdefault(rid, []).append(
+            {
+                "id": uid,
+                "email": row["email"],
+                "name": row["name"],
+            }
+        )
+    return rules, whitelist_map, whitelist_detail
+
+
+def _visibility_reason_for_user(
+    rule: Optional[dict],
+    user_id: Optional[int],
+    is_admin: bool,
+    whitelist_map: dict[int, set[int]],
+) -> Optional[str]:
+    if is_admin:
+        return "admin"
+    if not rule:
+        return "public"
+    visibility = _normalize_visibility_value(rule.get("visibility"))
+    if visibility != "restricted":
+        return "public"
+    if user_id is None:
+        return None
+    rid = int(rule["id"])
+    if user_id in whitelist_map.get(rid, set()):
+        return "whitelist"
+    return None
+
+
+def _ensure_visibility_rule(
+    conn: sqlite3.Connection,
+    resource_type: str,
+    resource_key: str,
+    *,
+    visibility: str = "public",
+    whitelist_user_ids: Optional[Iterable[int]] = None,
+    memo: Optional[str] = None,
+    actor_user_id: Optional[int] = None,
+) -> int:
+    """Create rule if missing; update visibility/whitelist when provided."""
+    _ensure_visibility_tables(conn)
+    rtype = str(resource_type or "").strip()
+    rkey = str(resource_key or "").strip()
+    if not rtype or not rkey:
+        raise ValueError("resource_type/resource_key 不能为空")
+    visibility_val = _normalize_visibility_value(visibility)
+    cur = conn.cursor()
+    existing = cur.execute(
+        "SELECT id FROM resource_visibility_rules WHERE resource_type=? AND resource_key=?",
+        (rtype, rkey),
+    ).fetchone()
+    if existing:
+        rid = int(existing[0])
+        cur.execute(
+            """
+            UPDATE resource_visibility_rules
+            SET visibility=?, memo=COALESCE(?, memo), updated_by=COALESCE(?, updated_by), updated_at=CURRENT_TIMESTAMP
+            WHERE id=?
+            """,
+            (visibility_val, memo, actor_user_id, rid),
+        )
+    else:
+        cur.execute(
+            """
+            INSERT OR IGNORE INTO resource_visibility_rules (resource_type, resource_key, visibility, memo, created_by, updated_by)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (rtype, rkey, visibility_val, memo, actor_user_id, actor_user_id),
+        )
+        rid_row = cur.execute(
+            "SELECT id FROM resource_visibility_rules WHERE resource_type=? AND resource_key=?",
+            (rtype, rkey),
+        ).fetchone()
+        if not rid_row:
+            conn.commit()
+            raise ValueError("创建可见性规则失败")
+        rid = int(rid_row[0])
+    if whitelist_user_ids is not None:
+        ids = _normalize_user_ids(whitelist_user_ids)
+        cur.execute("DELETE FROM resource_visibility_users WHERE rule_id=?", (rid,))
+        if ids:
+            cur.executemany(
+                "INSERT OR IGNORE INTO resource_visibility_users (rule_id, user_id) VALUES (?, ?)",
+                [(rid, uid) for uid in ids],
+            )
+    conn.commit()
+    return rid
+
+
+def set_visibility_rule(
+    conn: sqlite3.Connection,
+    resource_type: str,
+    resource_key: str,
+    *,
+    visibility: Any = _MISSING,
+    whitelist_user_ids: Any = _MISSING,
+    memo: Any = _MISSING,
+    actor_user_id: Optional[int] = None,
+) -> int:
+    """Upsert a visibility rule; supports partial updates (keep whitelist when not provided)."""
+    rtype = str(resource_type or "").strip()
+    rkey = str(resource_key or "").strip()
+    if not rtype or not rkey:
+        raise ValueError("resource_type/resource_key 不能为空")
+    cur = conn.cursor()
+    existing = cur.execute(
+        "SELECT id, visibility, memo FROM resource_visibility_rules WHERE resource_type=? AND resource_key=?",
+        (rtype, rkey),
+    ).fetchone()
+    current_vis = _normalize_visibility_value(existing["visibility"]) if existing else "public"
+    current_memo = existing["memo"] if existing else None
+    new_vis = current_vis if visibility is _MISSING else _normalize_visibility_value(visibility)
+    new_memo = current_memo if memo is _MISSING else memo
+    wl_ids: Optional[list[int]]
+    if whitelist_user_ids is _MISSING:
+        wl_ids = None  # keep
+    else:
+        wl_ids = _normalize_user_ids(whitelist_user_ids)
+    rid = _ensure_visibility_rule(
+        conn,
+        rtype,
+        rkey,
+        visibility=new_vis,
+        whitelist_user_ids=wl_ids,
+        memo=new_memo,
+        actor_user_id=actor_user_id,
+    )
+    return rid
+
+
+def delete_visibility_rule(conn: sqlite3.Connection, rule_id: int) -> None:
+    """Delete a rule only when it is public and has no whitelist."""
+    cur = conn.cursor()
+    row = cur.execute(
+        "SELECT id, visibility FROM resource_visibility_rules WHERE id=?",
+        (rule_id,),
+    ).fetchone()
+    if not row:
+        raise ValueError("规则不存在")
+    visibility = _normalize_visibility_value(row["visibility"])
+    wl = cur.execute(
+        "SELECT COUNT(1) FROM resource_visibility_users WHERE rule_id=?",
+        (rule_id,),
+    ).fetchone()[0]
+    if visibility != "public" or int(wl or 0) > 0:
+        raise ValueError("仅允许删除公开且无白名单的规则")
+    cur.execute("DELETE FROM resource_visibility_rules WHERE id=?", (rule_id,))
+    conn.commit()
+
+
+def list_visibility_rules(
+    conn: sqlite3.Connection,
+    resource_type: Optional[str] = None,
+    keyword: Optional[str] = None,
+) -> list[dict]:
+    """List rules with whitelist detail (admin-only usage)."""
+    rules, whitelist_map, whitelist_detail = _load_visibility_maps(conn)
+    result: list[dict] = []
+    keyword_lower = (keyword or "").strip().lower()
+    for (rtype, rkey), info in rules.items():
+        if resource_type and rtype != resource_type:
+            continue
+        if keyword_lower and keyword_lower not in rkey.lower():
+            continue
+        wl_ids = sorted(whitelist_map.get(info["id"], set()))
+        result.append(
+            {
+                "id": info["id"],
+                "resource_type": rtype,
+                "resource_key": rkey,
+                "visibility": info.get("visibility") or "public",
+                "memo": info.get("memo"),
+                "created_by": info.get("created_by"),
+                "updated_by": info.get("updated_by"),
+                "created_at": info.get("created_at"),
+                "updated_at": info.get("updated_at"),
+                "whitelist_user_ids": wl_ids,
+                "whitelist_users": whitelist_detail.get(info["id"], []),
+                "whitelist_count": len(wl_ids),
+            }
+        )
+    result.sort(key=lambda x: (x["resource_type"], x["resource_key"]))
+    return result
+
+
+def get_visibility_rule_by_id(conn: sqlite3.Connection, rule_id: int) -> Optional[dict]:
+    rules, whitelist_map, whitelist_detail = _load_visibility_maps(conn)
+    for (rtype, rkey), info in rules.items():
+        if int(info["id"]) != int(rule_id):
+            continue
+        wl_ids = sorted(whitelist_map.get(info["id"], set()))
+        return {
+            "id": info["id"],
+            "resource_type": rtype,
+            "resource_key": rkey,
+            "visibility": info.get("visibility") or "public",
+            "memo": info.get("memo"),
+            "created_by": info.get("created_by"),
+            "updated_by": info.get("updated_by"),
+            "created_at": info.get("created_at"),
+            "updated_at": info.get("updated_at"),
+            "whitelist_user_ids": wl_ids,
+            "whitelist_users": whitelist_detail.get(info["id"], []),
+            "whitelist_count": len(wl_ids),
+        }
+    return None
+
+
+def ensure_visibility_defaults(conn: sqlite3.Connection) -> None:
+    """Ensure every existing resource has a visibility rule (default public)."""
+    _ensure_visibility_tables(conn)
+    # Gather resources
+    try:
+        class_rows = conn.execute("SELECT key FROM pipeline_classes").fetchall()
+    except sqlite3.OperationalError:
+        class_rows = []
+    try:
+        evaluator_rows = conn.execute("SELECT key FROM evaluators").fetchall()
+    except sqlite3.OperationalError:
+        evaluator_rows = []
+    writer_types = _known_writer_types(conn)
+    rules_set = {(rtype, rkey) for rtype, rkey in RESTRICTED_DEFAULTS}
+    for row in class_rows:
+        key = str(row[0] or "").strip()
+        if not key:
+            continue
+        default_vis = "restricted" if ("pipeline_class", key) in rules_set else "public"
+        _ensure_visibility_rule(conn, "pipeline_class", key, visibility=default_vis)
+    for row in evaluator_rows:
+        key = str(row[0] or "").strip()
+        if not key:
+            continue
+        default_vis = "restricted" if ("evaluator", key) in rules_set else "public"
+        _ensure_visibility_rule(conn, "evaluator", key, visibility=default_vis)
+    for wt in writer_types:
+        default_vis = "restricted" if ("writer_type", wt) in rules_set else "public"
+        _ensure_visibility_rule(conn, "writer_type", wt, visibility=default_vis)
+    conn.commit()
+
+
+def list_visible_resources_for_user(conn: sqlite3.Connection, user: Optional[dict]) -> dict:
+    """Return visible resource keys grouped by type and reason."""
+    rules, whitelist_map, _ = _load_visibility_maps(conn)
+    uid: Optional[int]
+    try:
+        uid = int(user.get("id")) if user and user.get("id") is not None else None
+    except Exception:
+        uid = None
+    try:
+        is_admin = int(user.get("is_admin", 0)) == 1 if user else False
+    except Exception:
+        is_admin = False
+
+    def _build(resource_type: str, keys: Iterable[str]) -> list[dict]:
+        items: list[dict] = []
+        seen: set[str] = set()
+        for key in keys:
+            norm_key = str(key or "").strip()
+            if not norm_key or norm_key in seen:
+                continue
+            seen.add(norm_key)
+            rule = rules.get((resource_type, norm_key))
+            reason = _visibility_reason_for_user(rule, uid, is_admin, whitelist_map)
+            if reason:
+                items.append({"key": norm_key, "reason": reason})
+        return items
+
+    try:
+        class_keys = [row[0] for row in conn.execute("SELECT key FROM pipeline_classes").fetchall()]
+    except sqlite3.OperationalError:
+        class_keys = []
+    try:
+        evaluator_keys = [row[0] for row in conn.execute("SELECT key FROM evaluators").fetchall()]
+    except sqlite3.OperationalError:
+        evaluator_keys = []
+    writer_keys = _known_writer_types(conn)
+
+    return {
+        "pipeline_class": _build("pipeline_class", class_keys),
+        "evaluator": _build("evaluator", evaluator_keys),
+        "writer_type": _build("writer_type", writer_keys),
+    }
+
+
+def can_access_resource(
+    conn: sqlite3.Connection,
+    resource_type: str,
+    resource_key: str,
+    user: Optional[dict],
+    *,
+    preloaded: Optional[tuple[dict, dict, dict]] = None,
+) -> tuple[bool, Optional[str]]:
+    """Check visibility-based access for a resource."""
+    rules, wl_map, _ = preloaded if preloaded else _load_visibility_maps(conn)
+    uid: Optional[int]
+    try:
+        uid = int(user.get("id")) if user and user.get("id") is not None else None
+    except Exception:
+        uid = None
+    try:
+        is_admin = int(user.get("is_admin", 0)) == 1 if user else False
+    except Exception:
+        is_admin = False
+    reason = _visibility_reason_for_user(rules.get((resource_type, resource_key)), uid, is_admin, wl_map)
+    return (reason is not None, reason)
+
+def migrate_info_ai_review(conn: sqlite3.Connection) -> None:
+    cols = _table_columns(conn, "info_ai_review")
+    if cols:
+        pk_cols = set(_pk_columns(cols))
+        has_eval = any(str(row[1]) == "evaluator_key" for row in cols)
+        if has_eval and pk_cols == {"info_id", "evaluator_key"}:
+            _ensure_review_indexes(conn)
+            return
+    conn.execute("DROP TABLE IF EXISTS info_ai_review_v2")
+    conn.execute(
+        """
+        CREATE TABLE info_ai_review_v2 (
+            info_id       INTEGER NOT NULL,
+            evaluator_key TEXT NOT NULL DEFAULT 'news_evaluator',
+            final_score   REAL    NOT NULL DEFAULT 0.0,
+            ai_comment    TEXT    NOT NULL,
+            ai_summary    TEXT    NOT NULL,
+            ai_key_concepts TEXT,
+            ai_summary_long TEXT,
+            raw_response  TEXT,
+            created_at    TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at    TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (info_id, evaluator_key),
+            FOREIGN KEY (info_id) REFERENCES info(id)
+        )
+        """
+    )
+    has_old = bool(cols)
+    if has_old:
+        col_names = {str(row[1]) for row in cols}
+        has_concepts = "ai_key_concepts" in col_names
+        has_summary_long = "ai_summary_long" in col_names
+        has_eval_col = "evaluator_key" in col_names
+        conn.execute(
+            f"""
+            INSERT INTO info_ai_review_v2 (
+                info_id, evaluator_key, final_score, ai_comment, ai_summary,
+                ai_key_concepts, ai_summary_long, raw_response, created_at, updated_at
+            )
+            SELECT
+                info_id,
+                COALESCE({'evaluator_key' if has_eval_col else f"'{DEFAULT_EVALUATOR_KEY}'"}, '{DEFAULT_EVALUATOR_KEY}'),
+                COALESCE(final_score, 0.0),
+                COALESCE(ai_comment, ''),
+                COALESCE(ai_summary, ''),
+                {"ai_key_concepts" if has_concepts else "NULL"},
+                {"ai_summary_long" if has_summary_long else "NULL"},
+                raw_response,
+                created_at,
+                updated_at
+            FROM info_ai_review
+            """
+        )
+        conn.execute("ALTER TABLE info_ai_review RENAME TO info_ai_review_old")
+    conn.execute("ALTER TABLE info_ai_review_v2 RENAME TO info_ai_review")
+    _ensure_review_indexes(conn)
+    if has_old:
+        try:
+            conn.execute("DROP TABLE info_ai_review_old")
+        except Exception:
+            pass
+    conn.commit()
+
+
+def migrate_info_ai_scores(conn: sqlite3.Connection) -> None:
+    cols = _table_columns(conn, "info_ai_scores")
+    if cols:
+        pk_cols = set(_pk_columns(cols))
+        has_eval = any(str(row[1]) == "evaluator_key" for row in cols)
+        if has_eval and pk_cols == {"info_id", "evaluator_key", "metric_id"}:
+            _ensure_score_indexes(conn)
+            return
+    conn.execute("DROP TABLE IF EXISTS info_ai_scores_v2")
+    conn.execute(
+        """
+        CREATE TABLE info_ai_scores_v2 (
+            info_id       INTEGER NOT NULL,
+            evaluator_key TEXT NOT NULL DEFAULT 'news_evaluator',
+            metric_id     INTEGER NOT NULL,
+            score         INTEGER NOT NULL,
+            created_at    TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at    TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (info_id, evaluator_key, metric_id),
+            FOREIGN KEY (info_id) REFERENCES info(id),
+            FOREIGN KEY (metric_id) REFERENCES ai_metrics(id)
+        )
+        """
+    )
+    has_old = bool(cols)
+    if has_old:
+        col_names = {str(row[1]) for row in cols}
+        has_eval_col = "evaluator_key" in col_names
+        has_created = "created_at" in col_names
+        has_updated = "updated_at" in col_names
+        review_has_eval = _has_column(conn, "info_ai_review", "evaluator_key")
+        if has_eval_col:
+            conn.execute(
+                f"""
+                INSERT INTO info_ai_scores_v2 (info_id, evaluator_key, metric_id, score, created_at, updated_at)
+                SELECT info_id, evaluator_key, metric_id, score,
+                       {"created_at" if has_created else "CURRENT_TIMESTAMP"},
+                       {"updated_at" if has_updated else "CURRENT_TIMESTAMP"}
+                FROM info_ai_scores
+                """
+            )
+        else:
+            conn.execute(
+                f"""
+                INSERT INTO info_ai_scores_v2 (info_id, evaluator_key, metric_id, score, created_at, updated_at)
+                SELECT s.info_id,
+                       COALESCE(r.evaluator_key, '{DEFAULT_EVALUATOR_KEY}') AS evaluator_key,
+                       s.metric_id,
+                       s.score,
+                       {"s.created_at" if has_created else "CURRENT_TIMESTAMP"},
+                       {"s.updated_at" if has_updated else "CURRENT_TIMESTAMP"}
+                FROM info_ai_scores AS s
+                {"LEFT JOIN info_ai_review AS r ON r.info_id = s.info_id" if review_has_eval else ""}
+                """
+            )
+        conn.execute("ALTER TABLE info_ai_scores RENAME TO info_ai_scores_old")
+    conn.execute("ALTER TABLE info_ai_scores_v2 RENAME TO info_ai_scores")
+    _ensure_score_indexes(conn)
+    if has_old:
+        try:
+            conn.execute("DROP TABLE info_ai_scores_old")
+        except Exception:
+            pass
+    conn.commit()
+
+
+def ensure_ai_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ai_metrics (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            key            TEXT NOT NULL UNIQUE,
+            label_zh       TEXT NOT NULL,
+            rate_guide_zh  TEXT,
+            default_weight REAL,
+            active         INTEGER NOT NULL DEFAULT 1,
+            sort_order     INTEGER NOT NULL DEFAULT 0,
+            created_at     TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at     TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_ai_metrics_active
+        ON ai_metrics (active, sort_order)
+        """
+    )
+    migrate_info_ai_review(conn)
+    migrate_info_ai_scores(conn)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS evaluators (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            key          TEXT NOT NULL UNIQUE,
+            label_zh     TEXT NOT NULL,
+            description  TEXT,
+            prompt       TEXT,
+            active       INTEGER NOT NULL DEFAULT 1,
+            created_at   TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at   TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS evaluator_metrics (
+            evaluator_id INTEGER NOT NULL,
+            metric_id    INTEGER NOT NULL,
+            PRIMARY KEY (evaluator_id, metric_id),
+            FOREIGN KEY (evaluator_id) REFERENCES evaluators(id) ON DELETE CASCADE,
+            FOREIGN KEY (metric_id) REFERENCES ai_metrics(id)
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_evaluator_metrics_eval ON evaluator_metrics (evaluator_id)")
+    eval_cols = {row[1] for row in conn.execute("PRAGMA table_info(evaluators)").fetchall()}
+    if "prompt" not in eval_cols:
+        conn.execute("ALTER TABLE evaluators ADD COLUMN prompt TEXT")
+    if "active" not in eval_cols:
+        conn.execute("ALTER TABLE evaluators ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+    # Seed metrics
+    existing_keys = {row[0] for row in conn.execute("SELECT key FROM ai_metrics")}
+    to_insert = [
+        (
+            metric["key"],
+            metric["label_zh"],
+            metric.get("rate_guide_zh"),
+            metric.get("default_weight"),
+            metric.get("sort_order"),
+        )
+        for metric in DEFAULT_METRICS
+        if metric["key"] not in existing_keys
+    ]
+    if to_insert:
+        conn.executemany(
+            """
+            INSERT INTO ai_metrics (key, label_zh, rate_guide_zh, default_weight, sort_order)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            to_insert,
+        )
+    # Seed evaluators
+    seed_defs = (
+        ("news_evaluator", "资讯评估器", "通用资讯评估", ""),
+        ("legou_minigame_evaluator", "乐狗副玩法评估器", "乐狗 YouTube 副玩法评估", ""),
+        ("rok_minigame_evaluator", "ROK 副玩法评估器", "ROK 副玩法新游评估", ""),
+    )
+    for key, label, desc, prompt in seed_defs:
+        conn.execute(
+            "INSERT OR IGNORE INTO evaluators (key, label_zh, description, prompt, active) VALUES (?, ?, ?, ?, 1)",
+            (key, label, desc, prompt),
+        )
+        if prompt:
+            conn.execute(
+                """
+                UPDATE evaluators
+                SET prompt=COALESCE(NULLIF(prompt, ''), ?)
+                WHERE key=?
+                """,
+                (prompt, key),
+            )
+    try:
+        metric_rows = conn.execute("SELECT id, key FROM ai_metrics WHERE active=1").fetchall()
+        metric_id_map = {str(row[1]): int(row[0]) for row in metric_rows}
+        for key, _label, _desc, _prompt in seed_defs:
+            row = conn.execute("SELECT id FROM evaluators WHERE key=?", (key,)).fetchone()
+            if not row:
+                continue
+            ev_id = int(row[0])
+            if key in {"legou_minigame_evaluator", "rok_minigame_evaluator"}:
+                allowed_keys = ["rok_cod_fit"]
+                conn.execute("DELETE FROM evaluator_metrics WHERE evaluator_id=?", (ev_id,))
+            elif key == "news_evaluator":
+                allowed_keys = [k for k in metric_id_map.keys() if k != "rok_cod_fit"]
+                has_any = conn.execute(
+                    "SELECT 1 FROM evaluator_metrics WHERE evaluator_id=? LIMIT 1",
+                    (ev_id,),
+                ).fetchone()
+                if has_any:
+                    continue
+            else:
+                has_any = conn.execute(
+                    "SELECT 1 FROM evaluator_metrics WHERE evaluator_id=? LIMIT 1",
+                    (ev_id,),
+                ).fetchone()
+                if has_any:
+                    continue
+                allowed_keys = list(metric_id_map.keys())
+            metric_ids = [metric_id_map[k] for k in allowed_keys if k in metric_id_map]
+            if metric_ids:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO evaluator_metrics (evaluator_id, metric_id) VALUES (?, ?)",
+                    [(ev_id, mid) for mid in metric_ids],
+                )
+    except Exception:
+        pass
+    conn.commit()
+
 def ensure_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(str(DB_PATH)) as conn:
         conn.executescript(SCHEMA_SQL)
+        ensure_ai_tables(conn)
         cur = conn.cursor()
         cur.execute("PRAGMA table_info(pipeline_writers)")
         existing_cols = {row[1] for row in cur.fetchall()}
@@ -431,6 +1221,12 @@ def ensure_db() -> None:
                 VALUES ('legou_minigame', '乐狗副玩法', 'YouTube 小游戏推荐', 1)
                 """
             )
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO pipeline_classes (key, label_zh, description, enabled)
+                VALUES ('rok_minigame', 'ROK 副玩法新游', 'ROK 副玩法新游推荐', 1)
+                """
+            )
         except sqlite3.OperationalError:
             # 表不存在时静默跳过
             pass
@@ -441,6 +1237,9 @@ def ensure_db() -> None:
                 ).fetchone()
                 row_minigame = cur.execute(
                     "SELECT id FROM pipeline_classes WHERE key='legou_minigame' ORDER BY id LIMIT 1"
+                ).fetchone()
+                row_rok = cur.execute(
+                    "SELECT id FROM pipeline_classes WHERE key='rok_minigame' ORDER BY id LIMIT 1"
                 ).fetchone()
                 if row_general:
                     general_id = int(row_general[0])
@@ -500,66 +1299,39 @@ def ensure_db() -> None:
                             )
                         except sqlite3.IntegrityError:
                             pass
+                if row_rok:
+                    rok_id = int(row_rok[0])
+                    for cat in ("game_yt",):
+                        try:
+                            cur.execute(
+                                "INSERT OR IGNORE INTO pipeline_class_categories (pipeline_class_id, category_key) VALUES (?, ?)",
+                                (rok_id, cat),
+                            )
+                        except sqlite3.IntegrityError:
+                            pass
+                    for ev in ("rok_minigame_evaluator",):
+                        try:
+                            cur.execute(
+                                "INSERT OR IGNORE INTO pipeline_class_evaluators (pipeline_class_id, evaluator_key) VALUES (?, ?)",
+                                (rok_id, ev),
+                            )
+                        except sqlite3.IntegrityError:
+                            pass
+                    for wt in ("feishu_legou_game",):
+                        try:
+                            cur.execute(
+                                "INSERT OR IGNORE INTO pipeline_class_writers (pipeline_class_id, writer_type) VALUES (?, ?)",
+                                (rok_id, wt),
+                            )
+                        except sqlite3.IntegrityError:
+                            pass
             except sqlite3.OperationalError:
                 pass
-        # Seed 默认评估器及其允许的指标
+        # Ensure visibility tables & defaults
         try:
-            # 确保评估器表具备 prompt/active 列（兼容旧库）
-            cur.execute("PRAGMA table_info(evaluators)")
-            eval_cols = {row[1] for row in cur.fetchall()}
-            if eval_cols and "prompt" not in eval_cols:
-                cur.execute("ALTER TABLE evaluators ADD COLUMN prompt TEXT")
-            if eval_cols and "active" not in eval_cols:
-                cur.execute("ALTER TABLE evaluators ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
-            seed_defs = (
-                ("news_evaluator", "资讯评估器", "通用资讯评估"),
-                ("legou_minigame_evaluator", "乐狗副玩法评估器", "乐狗 YouTube 副玩法评估"),
-            )
-            for key, label, desc in seed_defs:
-                cur.execute(
-                    "INSERT OR IGNORE INTO evaluators (key, label_zh, description, prompt, active) VALUES (?, ?, ?, ?, 1)",
-                    (key, label, desc, ""),
-                )
-            try:
-                cur.execute(
-                    """
-                    INSERT OR IGNORE INTO ai_metrics (key, label_zh, rate_guide_zh, default_weight, active, sort_order)
-                    VALUES ('rok_cod_fit', 'ROK/COD 副玩法结合可能性', '5-高度可行；3-有限可行；1-不合适', 1.0, 1, 10)
-                    """
-                )
-            except sqlite3.OperationalError:
-                pass
-            # 将现有指标填充到评估器允许的指标列表（若尚未配置）
-            try:
-                metric_rows = cur.execute("SELECT id, key FROM ai_metrics WHERE active=1").fetchall()
-                metric_map = {str(row[1]): int(row[0]) for row in metric_rows}
-            except sqlite3.OperationalError:
-                metric_map = {}
-            for key, _label, _desc in seed_defs:
-                row = cur.execute("SELECT id FROM evaluators WHERE key=?", (key,)).fetchone()
-                if not row:
-                    continue
-                ev_id = int(row[0])
-                if key == "legou_minigame_evaluator":
-                    cur.execute("DELETE FROM evaluator_metrics WHERE evaluator_id=?", (ev_id,))
-                    target_keys = ["rok_cod_fit"]
-                else:
-                    exists = cur.execute(
-                        "SELECT 1 FROM evaluator_metrics WHERE evaluator_id=? LIMIT 1",
-                        (ev_id,),
-                    ).fetchone()
-                    if exists:
-                        continue
-                    target_keys = [k for k in metric_map.keys() if k != "rok_cod_fit"]
-                metric_ids = [metric_map[k] for k in target_keys if k in metric_map]
-                if metric_ids:
-                    cur.executemany(
-                        "INSERT OR IGNORE INTO evaluator_metrics (evaluator_id, metric_id) VALUES (?, ?)",
-                        [(ev_id, mid) for mid in metric_ids],
-                    )
-        except sqlite3.OperationalError:
-            # 旧版本可能缺少 ai_metrics/evaluators 表，忽略初始化
-            pass
+            ensure_visibility_defaults(conn)
+        except Exception as exc:
+            print(f"[WARN] ensure_visibility_defaults failed: {exc}")
         conn.commit()
 
 
@@ -1011,7 +1783,14 @@ def create_or_update_pipeline(
     pid: Optional[int] = None,
     *,
     owner_user_id: Optional[int] = None,
+    current_user: Optional[dict] = None,
 ) -> int:
+    rules, whitelist_map, whitelist_detail = _load_visibility_maps(conn)
+    preloaded_visibility = (rules, whitelist_map, whitelist_detail)
+    try:
+        is_admin = int(current_user.get("is_admin", 0)) == 1 if current_user else False
+    except Exception:
+        is_admin = False
     cur = conn.cursor()
     base = payload.get("pipeline") or {}
     existing_class_id: Optional[int] = None
@@ -1151,13 +1930,20 @@ def create_or_update_pipeline(
     if pid is not None and class_provided:
         class_changed = (existing_class_id is None) or (int(pipeline_class_insert) != int(existing_class_id))
     class_row = cur.execute(
-        "SELECT id, enabled FROM pipeline_classes WHERE id=?",
+        "SELECT id, key, enabled FROM pipeline_classes WHERE id=?",
         (pipeline_class_insert,),
     ).fetchone()
     if not class_row:
         raise ValueError("未找到管线类别")
     if int(class_row["enabled"] or 0) == 0:
         raise ValueError("管线类别未启用")
+    class_key = str(class_row["key"] or "")
+    if not is_admin:
+        allowed_class, _reason_class = can_access_resource(
+            conn, "pipeline_class", class_key, current_user, preloaded=preloaded_visibility
+        )
+        if not allowed_class:
+            raise ValueError("无权访问该管线类别")
     allowed_cats = {
         str(row[0])
         for row in cur.execute(
@@ -1192,6 +1978,12 @@ def create_or_update_pipeline(
             final_evaluator_key = default_allowed_evaluator
         else:
             raise ValueError("评估器不在该管线类别允许列表中")
+    if not is_admin:
+        allowed_eval, _reason_eval = can_access_resource(
+            conn, "evaluator", final_evaluator_key, current_user, preloaded=preloaded_visibility
+        )
+        if not allowed_eval:
+            raise ValueError("无权使用该评估器")
     allowed_metric_keys = get_allowed_metric_keys(conn, final_evaluator_key)
     evaluator_key_insert = final_evaluator_key
     should_update_evaluator = (
@@ -1232,6 +2024,12 @@ def create_or_update_pipeline(
     writer_type_val = str(writer_payload.get("type") or "").strip()
     if writer_type_val and allowed_writers and writer_type_val not in allowed_writers:
         raise ValueError("Writer 类型不在该管线类别允许范围内")
+    if writer_type_val and not is_admin:
+        allowed_writer, _reason_writer = can_access_resource(
+            conn, "writer_type", writer_type_val, current_user, preloaded=preloaded_visibility
+        )
+        if not allowed_writer:
+            raise ValueError("无权使用该 Writer 类型")
 
     if pid is None:
         if weekdays_norm is _MISSING:
@@ -1542,6 +2340,37 @@ def count_users(
         sql += " AND created_at <= ?"
         params.append(end)
     return int(conn.execute(sql, params).fetchone()[0])
+
+
+def search_users(conn: sqlite3.Connection, keyword: str, *, limit: int = 20) -> list[dict]:
+    q = (keyword or "").strip()
+    params: list[object] = []
+    sql = (
+        "SELECT id, email, name, is_admin, enabled, avatar_url "
+        "FROM users WHERE 1=1"
+    )
+    if q:
+        like = f"%{q.lower()}%"
+        sql += " AND (lower(email) LIKE ? OR lower(name) LIKE ?"
+        params.extend([like, like])
+        if q.isdigit():
+            sql += " OR id = ?"
+            params.append(int(q))
+        sql += ")"
+    sql += " ORDER BY id LIMIT ?"
+    params.append(int(limit))
+    rows = conn.execute(sql, params).fetchall()
+    return [
+        {
+            "id": int(r["id"]),
+            "email": r["email"],
+            "name": r["name"],
+            "is_admin": int(r["is_admin"] or 0),
+            "enabled": int(r["enabled"] or 0),
+            "avatar_url": r["avatar_url"],
+        }
+        for r in rows
+    ]
 
 
 def update_user(
@@ -1880,7 +2709,21 @@ def delete_pipeline(conn: sqlite3.Connection, pid: int) -> None:
     conn.commit()
 
 
-def fetch_options(conn: sqlite3.Connection) -> dict:
+def fetch_options(conn: sqlite3.Connection, user: Optional[dict] = None) -> dict:
+    rules, whitelist_map, _ = _load_visibility_maps(conn)
+    preloaded = (rules, whitelist_map, _)
+    try:
+        is_admin = int(user.get("is_admin", 0)) == 1 if user else False
+    except Exception:
+        is_admin = False
+    try:
+        user_id = int(user.get("id")) if user and user.get("id") is not None else None
+    except Exception:
+        user_id = None
+
+    def _can(resource_type: str, key: str) -> tuple[bool, Optional[str]]:
+        return can_access_resource(conn, resource_type, key, user, preloaded=preloaded)
+
     cur = conn.cursor()
     rows = cur.execute(
         "SELECT DISTINCT category FROM info WHERE category IS NOT NULL AND TRIM(category) <> '' ORDER BY category"
@@ -1919,25 +2762,38 @@ def fetch_options(conn: sqlite3.Connection) -> dict:
             writer_map.setdefault(cid, []).append(str(row[1]))
         for r in class_rows:
             cid = int(r["id"])
+            key = str(r["key"])
+            rule = rules.get(("pipeline_class", key))
+            can_view, reason = _can("pipeline_class", key)
+            if not can_view:
+                continue
+            writers_allowed = _dedupe_str_list(writer_map.get(cid, []))
+            if not is_admin:
+                writers_allowed = [w for w in writers_allowed if _can("writer_type", w)[0]]
             pipeline_classes.append(
                 {
                     "id": cid,
-                    "key": r["key"],
+                    "key": key,
                     "label_zh": r["label_zh"],
                     "description": r["description"],
                     "enabled": int(r["enabled"] or 0),
                     "categories": _dedupe_str_list(cat_map.get(cid, [])),
                     "evaluators": _dedupe_str_list(eval_map.get(cid, [])),
-                    "writers": _dedupe_str_list(writer_map.get(cid, [])),
+                    "writers": writers_allowed,
+                    "visibility": (rule.get("visibility") if rule else "public") or "public",
+                    "whitelist_user_ids": sorted(whitelist_map.get(rule["id"], set())) if rule else [],
+                    "whitelist_count": len(whitelist_map.get(rule["id"], set())) if rule else 0,
+                    "visibility_reason": reason or "public",
                 }
             )
     except sqlite3.OperationalError:
         pipeline_classes = []
-    evaluators = fetch_evaluators(conn)
+    evaluators = fetch_evaluators(conn, user=user)
+    writer_types = [w for w in _known_writer_types(conn) if is_admin or _can("writer_type", w)[0]]
     return {
         "categories": categories,
         "pipeline_classes": pipeline_classes,
-        "writer_types": ["feishu_md", "info_html"],
+        "writer_types": writer_types,
         "delivery_kinds": ["email", "feishu"],
         "metrics": _list_active_metrics(conn),
         "evaluators": evaluators,
@@ -1956,7 +2812,18 @@ def _dedupe_str_list(values: Iterable[object]) -> list[str]:
     return result
 
 
-def fetch_pipeline_classes(conn: sqlite3.Connection) -> list[dict]:
+def fetch_pipeline_classes(
+    conn: sqlite3.Connection,
+    *,
+    include_whitelist: bool = False,
+    user: Optional[dict] = None,
+) -> list[dict]:
+    rules, whitelist_map, whitelist_detail = _load_visibility_maps(conn)
+    preloaded = (rules, whitelist_map, whitelist_detail)
+    try:
+        is_admin = int(user.get("is_admin", 0)) == 1 if user else False
+    except Exception:
+        is_admin = False
     cur = conn.cursor()
     rows = cur.execute(
         "SELECT id, key, label_zh, description, enabled, created_at, updated_at FROM pipeline_classes ORDER BY id"
@@ -1985,18 +2852,37 @@ def fetch_pipeline_classes(conn: sqlite3.Connection) -> list[dict]:
     result: list[dict] = []
     for r in rows:
         cid = int(r["id"])
+        key = str(r["key"])
+        rule = rules.get(("pipeline_class", key))
+        can_view, reason = can_access_resource(conn, "pipeline_class", key, user, preloaded=preloaded)
+        if not can_view and not is_admin:
+            continue
+        writers_allowed = _dedupe_str_list(writer_map.get(cid, []))
+        if not is_admin:
+            writers_allowed = [
+                w for w in writers_allowed if can_access_resource(conn, "writer_type", w, user, preloaded=preloaded)[0]
+            ]
         result.append(
             {
                 "id": cid,
-                "key": r["key"],
+                "key": key,
                 "label_zh": r["label_zh"],
                 "description": r["description"],
                 "enabled": int(r["enabled"] or 0),
                 "categories": _dedupe_str_list(cat_map.get(cid, [])),
                 "evaluators": _dedupe_str_list(eval_map.get(cid, [])),
-                "writers": _dedupe_str_list(writer_map.get(cid, [])),
+                "writers": writers_allowed,
                 "created_at": r["created_at"],
                 "updated_at": r["updated_at"],
+                "visibility": (rule.get("visibility") if rule else "public") or "public",
+                "whitelist_user_ids": (
+                    sorted(whitelist_map.get(rule["id"], set())) if (include_whitelist and rule) else None
+                ),
+                "whitelist_users": (
+                    whitelist_detail.get(rule["id"], []) if (include_whitelist and rule) else None
+                ),
+                "whitelist_count": len(whitelist_map.get(rule["id"], set())) if rule else 0,
+                "visibility_reason": reason or ("admin" if is_admin else "public"),
             }
         )
     return result
@@ -2042,12 +2928,14 @@ def _replace_pipeline_class_links(
             )
 
 
-def create_pipeline_class(conn: sqlite3.Connection, payload: dict) -> int:
+def create_pipeline_class(conn: sqlite3.Connection, payload: dict, *, actor_user_id: Optional[int] = None) -> int:
     cur = conn.cursor()
     key = str(payload.get("key") or "").strip()
     label = str(payload.get("label_zh") or "").strip()
     description = payload.get("description")
     enabled_raw = payload.get("enabled", 1)
+    visibility_raw = payload.get("visibility", "public")
+    whitelist_ids_raw = payload.get("whitelist_user_ids")
     try:
         enabled = 1 if int(enabled_raw) else 0
     except (TypeError, ValueError):
@@ -2068,23 +2956,35 @@ def create_pipeline_class(conn: sqlite3.Connection, payload: dict) -> int:
         evaluators=payload.get("evaluators"),
         writers=payload.get("writers"),
     )
+    _ensure_visibility_rule(
+        conn,
+        "pipeline_class",
+        key,
+        visibility=_normalize_visibility_value(visibility_raw),
+        whitelist_user_ids=whitelist_ids_raw if whitelist_ids_raw is not None else None,
+        actor_user_id=actor_user_id,
+    )
     conn.commit()
     return cid
 
 
-def update_pipeline_class(conn: sqlite3.Connection, cid: int, payload: dict) -> None:
+def update_pipeline_class(conn: sqlite3.Connection, cid: int, payload: dict, *, actor_user_id: Optional[int] = None) -> None:
     cur = conn.cursor()
-    exists = cur.execute("SELECT id FROM pipeline_classes WHERE id=?", (cid,)).fetchone()
+    exists = cur.execute("SELECT id, key FROM pipeline_classes WHERE id=?", (cid,)).fetchone()
     if not exists:
         raise ValueError("未找到管线类别")
+    existing_key = str(exists["key"])
     raw_key = payload.get("key", _MISSING)
     raw_label = payload.get("label_zh", _MISSING)
     raw_desc = payload.get("description", _MISSING)
     raw_enabled = payload.get("enabled", _MISSING)
+    raw_visibility = payload.get("visibility", _MISSING)
+    raw_whitelist = payload.get("whitelist_user_ids", _MISSING)
     try:
         enabled_param = None if raw_enabled is _MISSING else (1 if int(raw_enabled) else 0)
     except (TypeError, ValueError):
         enabled_param = 1
+    new_key = existing_key if raw_key is _MISSING else str(raw_key or "").strip()
     cur.execute(
         """
         UPDATE pipeline_classes
@@ -2096,7 +2996,7 @@ def update_pipeline_class(conn: sqlite3.Connection, cid: int, payload: dict) -> 
         WHERE id=?
         """,
         (
-            None if raw_key is _MISSING else str(raw_key or "").strip(),
+            None if raw_key is _MISSING else new_key,
             None if raw_label is _MISSING else str(raw_label or "").strip(),
             None if raw_desc is _MISSING else raw_desc,
             enabled_param,
@@ -2110,20 +3010,39 @@ def update_pipeline_class(conn: sqlite3.Connection, cid: int, payload: dict) -> 
         evaluators=payload.get("evaluators", _MISSING) if "evaluators" in payload else _MISSING,
         writers=payload.get("writers", _MISSING) if "writers" in payload else _MISSING,
     )
+    if raw_visibility is not _MISSING or raw_whitelist is not _MISSING or new_key:
+        set_visibility_rule(
+            conn,
+            "pipeline_class",
+            new_key,
+            visibility=raw_visibility,
+            whitelist_user_ids=raw_whitelist,
+            actor_user_id=actor_user_id,
+        )
+    else:
+        _ensure_visibility_rule(conn, "pipeline_class", new_key, actor_user_id=actor_user_id)
     conn.commit()
 
 
 def delete_pipeline_class(conn: sqlite3.Connection, cid: int) -> None:
     cur = conn.cursor()
-    row = cur.execute("SELECT id FROM pipeline_classes WHERE id=?", (cid,)).fetchone()
+    row = cur.execute("SELECT id, key FROM pipeline_classes WHERE id=?", (cid,)).fetchone()
     if not row:
         raise ValueError("未找到管线类别")
+    class_key = str(row["key"])
     dependent = cur.execute("SELECT COUNT(1) FROM pipelines WHERE pipeline_class_id=?", (cid,)).fetchone()
     if dependent and int(dependent[0]) > 0:
         raise ValueError("存在关联管线，无法删除")
     for table in ("pipeline_class_categories", "pipeline_class_evaluators", "pipeline_class_writers"):
         cur.execute(f"DELETE FROM {table} WHERE pipeline_class_id=?", (cid,))
     cur.execute("DELETE FROM pipeline_classes WHERE id=?", (cid,))
+    try:
+        cur.execute(
+            "DELETE FROM resource_visibility_rules WHERE resource_type='pipeline_class' AND resource_key=?",
+            (class_key,),
+        )
+    except Exception:
+        pass
     conn.commit()
 
 
@@ -2479,9 +3398,17 @@ def fetch_info_list(
     category: Optional[str] = None,
     source: Optional[str] = None,
     search: Optional[str] = None,
+    search_fields: Optional[List[str]] = None,
+    evaluator_key: Optional[str] = None,
 ) -> dict:
     clauses: List[str] = []
     params: List[Any] = []
+    eval_key = (evaluator_key or DEFAULT_EVALUATOR_KEY).strip() or DEFAULT_EVALUATOR_KEY
+    agg_params: List[Any] = []
+    agg_where = ""
+    if evaluator_key:
+        agg_where = "WHERE evaluator_key=?"
+        agg_params.append(eval_key)
     if category:
         cat_key = category.strip()
         if cat_key:
@@ -2493,15 +3420,47 @@ def fetch_info_list(
             clauses.append("i.source = ?")
             params.append(src_key)
     term = search.strip() if isinstance(search, str) else ""
+    normalized_fields: List[str] = []
+    for field in search_fields or []:
+        key = str(field or "").strip().lower()
+        if key and key in INFO_SEARCH_FIELD_MAP and key not in normalized_fields:
+            normalized_fields.append(key)
     if term:
-        clauses.append("(i.title LIKE ? OR i.link LIKE ?)")
+        fields = normalized_fields or list(DEFAULT_INFO_SEARCH_FIELDS)
         like = f"%{term}%"
-        params.extend([like, like])
+        search_predicates: List[str] = []
+        search_params: List[Any] = []
+        for field in fields:
+            col = INFO_SEARCH_FIELD_MAP[field]
+            if col.startswith("r."):
+                col_expr = col.replace("r.", "rs.")
+                search_predicates.append(
+                    f"EXISTS (SELECT 1 FROM info_ai_review AS rs WHERE rs.info_id = i.id AND {col_expr} LIKE ?)"
+                )
+            else:
+                search_predicates.append(f"{col} LIKE ?")
+            search_params.append(like)
+        if search_predicates:
+            clauses.append("(" + " OR ".join(search_predicates) + ")")
+            params.extend(search_params)
     where_clause = "WHERE " + " AND ".join(clauses) if clauses else ""
+    review_agg_join = f"""
+        LEFT JOIN (
+            SELECT info_id,
+                   AVG(final_score) AS final_score_avg,
+                   COUNT(*) AS review_count,
+                   MAX(updated_at) AS last_review_at
+            FROM info_ai_review
+            {agg_where}
+            GROUP BY info_id
+        ) AS r ON r.info_id = i.id
+    """
     total = conn.execute(
-        f"SELECT COUNT(1) FROM info AS i {where_clause}",
-        params,
+        f"SELECT COUNT(DISTINCT i.id) FROM info AS i {review_agg_join} {where_clause}",
+        [*agg_params, *params],
     ).fetchone()[0]
+    # For data rows, reuse the same join (already scoped if evaluator is provided).
+    data_params: List[Any] = [*agg_params, *params, limit, offset]
     rows = conn.execute(
         f"""
         SELECT i.id,
@@ -2512,18 +3471,19 @@ def fetch_info_list(
                COALESCE(cat.label_zh, i.category) AS category_label,
                i.publish,
                i.link,
-                i.store_link,
-               r.final_score,
-               r.updated_at AS review_updated_at
+               i.store_link,
+               r.final_score_avg,
+               r.review_count,
+               r.last_review_at AS review_updated_at
         FROM info AS i
         LEFT JOIN sources AS src ON src.key = i.source
         LEFT JOIN categories AS cat ON cat.key = i.category
-        LEFT JOIN info_ai_review AS r ON r.info_id = i.id
+        {review_agg_join}
         {where_clause}
         ORDER BY i.publish DESC, i.id DESC
         LIMIT ? OFFSET ?
         """,
-        [*params, limit, offset],
+        data_params,
     ).fetchall()
     items = [
         {
@@ -2536,7 +3496,8 @@ def fetch_info_list(
             "publish": row["publish"],
             "link": row["link"],
             "store_link": row["store_link"],
-            "final_score": float(row["final_score"]) if row["final_score"] is not None else None,
+            "final_score": float(row["final_score_avg"]) if row["final_score_avg"] is not None else None,
+            "review_count": int(row["review_count"]) if row["review_count"] is not None else 0,
             "review_updated_at": row["review_updated_at"],
         }
         for row in rows
@@ -2547,7 +3508,7 @@ def fetch_info_list(
 def fetch_info_detail(conn: sqlite3.Connection, info_id: int) -> Optional[dict]:
     row = conn.execute(
         """
-        SELECT i.id, i.title, i.source, i.category, i.publish, i.link, i.store_link, i.detail,
+        SELECT i.id, i.title, i.source, i.category, i.publish, i.link, i.store_link, i.creator, i.detail,
                COALESCE(src.label_zh, i.source) AS source_label,
                COALESCE(cat.label_zh, i.category) AS category_label
         FROM info AS i
@@ -2569,13 +3530,17 @@ def fetch_info_detail(conn: sqlite3.Connection, info_id: int) -> Optional[dict]:
         "publish": row["publish"],
         "link": row["link"],
         "store_link": row["store_link"],
+        "creator": row["creator"],
         "detail": row["detail"],
     }
 
 
-def fetch_info_ai_review(conn: sqlite3.Connection, info_id: int) -> dict:
-    review = conn.execute(
-        """
+def fetch_info_ai_review(conn: sqlite3.Connection, info_id: int, evaluator_key: Optional[str] = None) -> dict:
+    eval_key = (evaluator_key or DEFAULT_EVALUATOR_KEY).strip() or DEFAULT_EVALUATOR_KEY
+    review_has_eval = _has_column(conn, "info_ai_review", "evaluator_key")
+    scores_has_eval = _has_column(conn, "info_ai_scores", "evaluator_key")
+    review_params: list[Any] = [info_id]
+    review_sql = """
         SELECT final_score,
                ai_comment,
                ai_summary,
@@ -2583,22 +3548,27 @@ def fetch_info_ai_review(conn: sqlite3.Connection, info_id: int) -> dict:
                ai_summary_long,
                raw_response,
                updated_at,
-               created_at
+               created_at,
+               evaluator_key
         FROM info_ai_review
         WHERE info_id=?
-        """,
-        (info_id,),
-    ).fetchone()
-    scores = conn.execute(
-        """
+    """
+    if review_has_eval:
+        review_sql += " AND evaluator_key=?"
+        review_params.append(eval_key)
+    review = conn.execute(review_sql, tuple(review_params)).fetchone()
+    scores_params: list[Any] = [info_id]
+    scores_sql = """
         SELECT m.key, m.label_zh, s.score
         FROM info_ai_scores AS s
         JOIN ai_metrics AS m ON m.id = s.metric_id
         WHERE s.info_id=?
-        ORDER BY m.sort_order ASC, m.id ASC
-        """,
-        (info_id,),
-    ).fetchall()
+    """
+    if scores_has_eval:
+        scores_sql += " AND s.evaluator_key=?"
+        scores_params.append(eval_key)
+    scores_sql += " ORDER BY m.sort_order ASC, m.id ASC"
+    scores = conn.execute(scores_sql, tuple(scores_params)).fetchall()
     concepts: list[str] = []
     if review:
         raw_concepts = review["ai_key_concepts"]
@@ -2624,7 +3594,41 @@ def fetch_info_ai_review(conn: sqlite3.Connection, info_id: int) -> dict:
                     else:
                         concepts = []
 
-    return {
+    available_keys: set[str] = set()
+    if review_has_eval:
+        try:
+            for row in conn.execute(
+                "SELECT DISTINCT evaluator_key FROM info_ai_review WHERE info_id=?",
+                (info_id,),
+            ).fetchall():
+                if row and row[0]:
+                    available_keys.add(str(row[0]))
+        except sqlite3.OperationalError:
+            pass
+    if scores_has_eval:
+        try:
+            for row in conn.execute(
+                "SELECT DISTINCT evaluator_key FROM info_ai_scores WHERE info_id=?",
+                (info_id,),
+            ).fetchall():
+                if row and row[0]:
+                    available_keys.add(str(row[0]))
+        except sqlite3.OperationalError:
+            pass
+    if not review_has_eval and not scores_has_eval:
+        available_keys.add(DEFAULT_EVALUATOR_KEY)
+    labels: dict[str, str] = {}
+    try:
+        eval_rows = conn.execute("SELECT key, label_zh FROM evaluators").fetchall()
+        labels = {str(r[0]): str(r[1]) for r in eval_rows}
+    except sqlite3.OperationalError:
+        labels = {}
+    available_list = [
+        {"key": key, "label_zh": labels.get(key), "active": int(key == eval_key)}
+        for key in sorted(available_keys)
+    ]
+
+    result = {
         "final_score": float(review["final_score"]) if review and review["final_score"] is not None else None,
         "ai_comment": review["ai_comment"] if review else None,
         "ai_summary": review["ai_summary"] if review else None,
@@ -2633,6 +3637,8 @@ def fetch_info_ai_review(conn: sqlite3.Connection, info_id: int) -> dict:
         "raw_response": review["raw_response"] if review else None,
         "updated_at": review["updated_at"] if review else None,
         "created_at": review["created_at"] if review else None,
+        "evaluator_key": eval_key,
+        "available_evaluators": available_list,
         "scores": [
             {
                 "metric_key": row["key"],
@@ -2642,6 +3648,8 @@ def fetch_info_ai_review(conn: sqlite3.Connection, info_id: int) -> dict:
             for row in scores
         ],
     }
+    result["has_review"] = bool(result["scores"]) or result["final_score"] is not None
+    return result
 
 
 def fetch_ai_metrics(conn: sqlite3.Connection) -> list[dict]:
@@ -2792,7 +3800,18 @@ def _metric_keys_from_payload(conn: sqlite3.Connection, metrics: Iterable[Any]) 
     return metric_ids
 
 
-def fetch_evaluators(conn: sqlite3.Connection) -> list[dict]:
+def fetch_evaluators(
+    conn: sqlite3.Connection,
+    *,
+    include_whitelist: bool = False,
+    user: Optional[dict] = None,
+) -> list[dict]:
+    rules, whitelist_map, whitelist_detail = _load_visibility_maps(conn)
+    preloaded = (rules, whitelist_map, whitelist_detail)
+    try:
+        is_admin = int(user.get("is_admin", 0)) == 1 if user else False
+    except Exception:
+        is_admin = False
     try:
         rows = conn.execute(
             "SELECT id, key, label_zh, description, prompt, active, created_at, updated_at FROM evaluators ORDER BY id"
@@ -2813,23 +3832,40 @@ def fetch_evaluators(conn: sqlite3.Connection) -> list[dict]:
             metric_map.setdefault(int(ev_id), []).append(str(metric_key))
     except sqlite3.OperationalError:
         metric_map = {}
-    return [
-        {
-            "id": int(row["id"]),
-            "key": row["key"],
-            "label_zh": row["label_zh"],
-            "description": row["description"],
-            "prompt": row["prompt"],
-            "active": int(row["active"] or 0),
-            "metrics": _dedupe_str_list(metric_map.get(int(row["id"]), [])),
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
-        for row in rows
-    ]
+    result: list[dict] = []
+    for row in rows:
+        key = str(row["key"])
+        rule = rules.get(("evaluator", key))
+        can_view, reason = can_access_resource(conn, "evaluator", key, user, preloaded=preloaded)
+        if not can_view and not is_admin:
+            continue
+        eval_id = int(row["id"])
+        result.append(
+            {
+                "id": eval_id,
+                "key": key,
+                "label_zh": row["label_zh"],
+                "description": row["description"],
+                "prompt": row["prompt"],
+                "active": int(row["active"] or 0),
+                "metrics": _dedupe_str_list(metric_map.get(eval_id, [])),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "visibility": (rule.get("visibility") if rule else "public") or "public",
+                "whitelist_user_ids": (
+                    sorted(whitelist_map.get(rule["id"], set())) if (include_whitelist and rule) else None
+                ),
+                "whitelist_users": (
+                    whitelist_detail.get(rule["id"], []) if (include_whitelist and rule) else None
+                ),
+                "whitelist_count": len(whitelist_map.get(rule["id"], set())) if rule else 0,
+                "visibility_reason": reason or ("admin" if is_admin else "public"),
+            }
+        )
+    return result
 
 
-def create_evaluator(conn: sqlite3.Connection, payload: dict) -> int:
+def create_evaluator(conn: sqlite3.Connection, payload: dict, *, actor_user_id: Optional[int] = None) -> int:
     cur = conn.cursor()
     key = str(payload.get("key") or "").strip()
     label = str(payload.get("label_zh") or "").strip()
@@ -2837,6 +3873,8 @@ def create_evaluator(conn: sqlite3.Connection, payload: dict) -> int:
     prompt = payload.get("prompt")
     active_raw = payload.get("active", 1)
     metrics_raw = payload.get("metrics") or []
+    visibility_raw = payload.get("visibility", "public")
+    whitelist_ids_raw = payload.get("whitelist_user_ids")
     if not key:
         raise ValueError("评估器 key 不能为空")
     if not label:
@@ -2868,23 +3906,40 @@ def create_evaluator(conn: sqlite3.Connection, payload: dict) -> int:
             "INSERT OR IGNORE INTO evaluator_metrics (evaluator_id, metric_id) VALUES (?, ?)",
             [(ev_id, mid) for mid in metric_ids],
         )
+    _ensure_visibility_rule(
+        conn,
+        "evaluator",
+        key,
+        visibility=_normalize_visibility_value(visibility_raw),
+        whitelist_user_ids=whitelist_ids_raw if whitelist_ids_raw is not None else None,
+        actor_user_id=actor_user_id,
+    )
     conn.commit()
     return ev_id
 
 
-def update_evaluator(conn: sqlite3.Connection, evaluator_id: int, payload: dict) -> None:
+def update_evaluator(
+    conn: sqlite3.Connection,
+    evaluator_id: int,
+    payload: dict,
+    *,
+    actor_user_id: Optional[int] = None,
+) -> None:
     cur = conn.cursor()
     existing = cur.execute(
-        "SELECT id FROM evaluators WHERE id=?",
+        "SELECT id, key FROM evaluators WHERE id=?",
         (evaluator_id,),
     ).fetchone()
     if not existing:
         raise ValueError("未找到评估器")
+    existing_key = str(existing["key"])
     label = payload.get("label_zh")
     description = payload.get("description")
     prompt = payload.get("prompt")
     active = payload.get("active")
     metrics = payload.get("metrics", _MISSING)
+    raw_visibility = payload.get("visibility", _MISSING)
+    raw_whitelist = payload.get("whitelist_user_ids", _MISSING)
     updates: list[str] = []
     params: list[Any] = []
     if label is not None:
@@ -2923,6 +3978,17 @@ def update_evaluator(conn: sqlite3.Connection, evaluator_id: int, payload: dict)
                 "INSERT OR IGNORE INTO evaluator_metrics (evaluator_id, metric_id) VALUES (?, ?)",
                 [(evaluator_id, mid) for mid in metric_ids],
             )
+    if raw_visibility is not _MISSING or raw_whitelist is not _MISSING or existing_key:
+        set_visibility_rule(
+            conn,
+            "evaluator",
+            existing_key,
+            visibility=raw_visibility,
+            whitelist_user_ids=raw_whitelist,
+            actor_user_id=actor_user_id,
+        )
+    else:
+        _ensure_visibility_rule(conn, "evaluator", existing_key, actor_user_id=actor_user_id)
     conn.commit()
 
 
@@ -2943,6 +4009,13 @@ def delete_evaluator(conn: sqlite3.Connection, evaluator_id: int) -> None:
     if refs_class or refs_pipeline:
         raise ValueError("评估器仍在使用中，无法删除")
     cur.execute("DELETE FROM evaluators WHERE id=?", (evaluator_id,))
+    try:
+        cur.execute(
+            "DELETE FROM resource_visibility_rules WHERE resource_type='evaluator' AND resource_key=?",
+            (eval_key,),
+        )
+    except Exception:
+        pass
     conn.commit()
 
 

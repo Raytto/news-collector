@@ -34,6 +34,14 @@ def _env_pipeline_id() -> Optional[int]:
         return None
 
 
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.OperationalError:
+        return False
+    return any(str(row[1]) == column for row in rows)
+
+
 def _load_pipeline_meta(conn: sqlite3.Connection, pid: int) -> Dict[str, Any]:
     cur = conn.cursor()
     meta: Dict[str, Any] = {"evaluator_key": "legou_minigame_evaluator"}
@@ -139,9 +147,13 @@ def load_articles(
     include_sources: Set[str],
     cutoff: datetime,
 ) -> List[Dict[str, Any]]:
+    review_has_eval = _has_column(conn, "info_ai_review", "evaluator_key")
     placeholders = ",".join(["?"] * len(categories)) if categories else ""
-    params: List[Any] = [evaluator_key]
-    where_fragments = ["r.evaluator_key=?"]
+    params: List[Any] = []
+    where_fragments: List[str] = []
+    if review_has_eval:
+        where_fragments.append("r.evaluator_key=?")
+        params.append(evaluator_key)
     if categories:
         where_fragments.append(f"i.category IN ({placeholders})")
         params.extend(categories)
@@ -151,7 +163,7 @@ def load_articles(
                r.ai_summary, r.ai_comment, r.final_score
         FROM info AS i
         JOIN info_ai_review AS r ON r.info_id = i.id
-        WHERE {' AND '.join(where_fragments)}
+        WHERE {' AND '.join(where_fragments) if where_fragments else '1=1'}
         ORDER BY r.final_score DESC, i.publish DESC
         """,
         tuple(params),
