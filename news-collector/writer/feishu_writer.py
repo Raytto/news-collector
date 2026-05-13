@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from urllib.parse import unquote, urlparse, urlunparse
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT.parent / "data"
@@ -23,6 +24,7 @@ DEFAULT_SOURCE_BONUS: Dict[str, float] = {
 DEFAULT_LIMIT_PER_CATEGORY = 10
 DEFAULT_PER_SOURCE_CAP = 3
 DEFAULT_CATEGORIES = "game,tech"
+FUTURE_PUBLISH_TOLERANCE = timedelta(hours=2)
 
 # Helpers for presentation in Feishu message
 # Use emoji/text star for better visibility in Feishu
@@ -170,6 +172,39 @@ def parse_args() -> argparse.Namespace:
         help="JSON mapping for manual bonus per source before clipping (例如 '{\"openai.research\": 2}')",
     )
     return p.parse_args()
+
+
+def canonical_link_key(link: str) -> str:
+    raw = str(link or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return raw
+
+    path = unquote(parsed.path or "")
+    lower_path = path.lower()
+    marker = "/index.php/"
+    while marker in lower_path:
+        idx = lower_path.find(marker)
+        path = path[:idx] + "/" + path[idx + len(marker):]
+        lower_path = path.lower()
+    if lower_path.endswith("/index.php"):
+        path = path[: -len("/index.php")] or "/"
+    if len(path) > 1:
+        path = path.rstrip("/")
+
+    return urlunparse(
+        (
+            parsed.scheme.lower(),
+            parsed.netloc.lower(),
+            path,
+            "",
+            parsed.query,
+            "",
+        )
+    )
 
 
 def _env_pipeline_id() -> Optional[int]:
@@ -681,11 +716,13 @@ def main() -> None:
         articles = load_article_scores(conn, evaluator_key=evaluator_key)
 
     by_cat: Dict[str, List[Dict[str, Any]]] = {c: [] for c in categories}
+    now_utc = datetime.now(timezone.utc)
+    max_publish_time = now_utc + FUTURE_PUBLISH_TOLERANCE
     seen_links: Set[str] = set()
 
     for article in articles:
         dt = try_parse_dt(article.get("publish", ""))
-        if not dt or dt < cutoff:
+        if not dt or dt < cutoff or dt > max_publish_time:
             continue
         category = article.get("category", "")
         if categories and category not in by_cat and article.get("source", "") not in include_sources:
@@ -693,9 +730,11 @@ def main() -> None:
         link = article.get("link", "").strip()
         if not link:
             continue
-        if link in seen_links:
+        link_key = canonical_link_key(link)
+        if link_key in seen_links:
             continue
-        seen_links.add(link)
+        seen_links.add(link_key)
+        link = link_key or link
 
         title = article.get("ai_summary", "").strip() or article.get("title", "").strip()
         if not title:

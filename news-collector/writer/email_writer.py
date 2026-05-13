@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode, urlparse, urlunparse
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_HOURS = 24
@@ -20,6 +20,7 @@ DEFAULT_SOURCE_BONUS: Dict[str, float] = {
 }
 DEFAULT_LIMIT_PER_CATEGORY = 10
 DEFAULT_PER_SOURCE_CAP = 0  # <=0 表示不限制
+FUTURE_PUBLISH_TOLERANCE = timedelta(hours=2)
 
 WRITER_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = WRITER_DIR.parent
@@ -271,6 +272,39 @@ def human_time(publish: str) -> str:
     if not dt:
         return publish
     return dt.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M 北京时间")
+
+
+def canonical_link_key(link: str) -> str:
+    raw = str(link or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return raw
+
+    path = unquote(parsed.path or "")
+    lower_path = path.lower()
+    marker = "/index.php/"
+    while marker in lower_path:
+        idx = lower_path.find(marker)
+        path = path[:idx] + "/" + path[idx + len(marker):]
+        lower_path = path.lower()
+    if lower_path.endswith("/index.php"):
+        path = path[: -len("/index.php")] or "/"
+    if len(path) > 1:
+        path = path.rstrip("/")
+
+    return urlunparse(
+        (
+            parsed.scheme.lower(),
+            parsed.netloc.lower(),
+            path,
+            "",
+            parsed.query,
+            "",
+        )
+    )
 
 
 def load_active_metrics(
@@ -938,13 +972,15 @@ def main() -> None:
                 qs["pipeline_id"] = pid
             unsubscribe_url = f"{frontend_base}/unsubscribe?{urlencode(qs)}"
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, effective_hours))
+    now_utc = datetime.now(timezone.utc)
+    cutoff = now_utc - timedelta(hours=max(1, effective_hours))
+    max_publish_time = now_utc + FUTURE_PUBLISH_TOLERANCE
     entries: List[Dict[str, Any]] = []
     seen_links: Set[str] = set()
 
     for article in articles:
         dt = try_parse_dt(article.get("publish", ""))
-        if not dt or dt < cutoff:
+        if not dt or dt < cutoff or dt > max_publish_time:
             continue
         category = article.get("category", "")
         source = article.get("source", "")
@@ -963,9 +999,11 @@ def main() -> None:
         title = article.get("title", "").strip()
         if not title:
             continue
-        if link in seen_links:
+        link_key = canonical_link_key(link)
+        if link_key in seen_links:
             continue
-        seen_links.add(link)
+        seen_links.add(link_key)
+        link = link_key or link
         scores = {key: int(value) for key, value in article.get("scores", {}).items() if key in metric_keys}
         weighted = compute_weighted_score(scores, weights)
         if weighted <= 0:

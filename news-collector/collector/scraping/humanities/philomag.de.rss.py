@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import unquote, urlparse, urlunparse
 
 import feedparser
 import re
@@ -69,6 +70,39 @@ def _html_to_text(html: str) -> str:
     return _clean_text(text)
 
 
+def _canonical_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return raw
+
+    path = unquote(parsed.path or "")
+    lower_path = path.lower()
+    marker = "/index.php/"
+    while marker in lower_path:
+        idx = lower_path.find(marker)
+        path = path[:idx] + "/" + path[idx + len(marker):]
+        lower_path = path.lower()
+    if lower_path.endswith("/index.php"):
+        path = path[: -len("/index.php")] or "/"
+    if len(path) > 1:
+        path = path.rstrip("/")
+
+    return urlunparse(
+        (
+            parsed.scheme.lower(),
+            parsed.netloc.lower(),
+            path,
+            "",
+            parsed.query,
+            "",
+        )
+    )
+
+
 def fetch_feed(url: str = RSS_URL):
     d = feedparser.parse(url)
     if getattr(d, "bozo", False):
@@ -127,7 +161,7 @@ def collect_entries(feed: Any, limit: int = 10) -> List[Dict[str, str]]:
     _DETAIL_CACHE.clear()
     for e in getattr(feed, "entries", []):
         title = (e.get("title") or "").strip()
-        link = (e.get("link") or "").strip()
+        link = _canonical_url(e.get("link") or "")
         if not title or not link:
             continue
         dt = _parse_dt(e)
@@ -177,7 +211,8 @@ def _pick_main(soup: BeautifulSoup):
 
 
 def fetch_article_detail(url: str) -> str:
-    cached = _DETAIL_CACHE.get(url)
+    canonical_url = _canonical_url(url)
+    cached = _DETAIL_CACHE.get(canonical_url)
     if cached:
         return cached
 
@@ -185,16 +220,16 @@ def fetch_article_detail(url: str) -> str:
     try:
         d = fetch_feed(RSS_URL)
         for e in getattr(d, "entries", []):
-            if (e.get("link") or "").strip() == url:
+            if _canonical_url(e.get("link") or "") == canonical_url:
                 detail = _extract_content(e)
                 if detail:
-                    _DETAIL_CACHE[url] = detail
+                    _DETAIL_CACHE[canonical_url] = detail
                     return detail
     except Exception:
         pass
 
     # Fallback 2: final attempt by fetching the article page
-    resp = requests.get(url, headers={"User-Agent": UA}, timeout=30)
+    resp = requests.get(canonical_url or url, headers={"User-Agent": UA}, timeout=30)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
     for tag in soup.find_all([
