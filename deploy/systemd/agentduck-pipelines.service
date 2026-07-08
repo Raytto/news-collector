@@ -1,0 +1,13 @@
+[Unit]
+Description=AgentDuck daily collect/evaluate/write/deliver pipeline
+Wants=network-online.target
+After=network-online.target agentduck-backend.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/news-collector
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/root/anaconda3/bin:/root/miniconda3/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash -lc 'cd /opt/news-collector && bash scripts/auto-pipelines-once.sh'
+ExecStartPost=/bin/bash -lc 'find /opt/news-collector/data/output -type f -mtime +7 -delete 2>/dev/null || true'
+ExecStartPost=/bin/bash -lc 'find /opt/news-collector/data/temp -type f -ctime +7 -delete 2>/dev/null || true'

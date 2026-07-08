@@ -1,0 +1,10 @@
+[Unit]
+Description=Run AgentDuck pipelines every day at 09:30 Asia/Shanghai
+
+[Timer]
+OnCalendar=*-*-* 09:30:00
+AccuracySec=1min
+Unit=agentduck-pipelines.service
+
+[Install]
+WantedBy=timers.target
