@@ -2,60 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-FRONTEND_DIR="$ROOT_DIR/frontend"
+FRONTEND_DIR="$ROOT_DIR/frontend-lite"
 DEPLOY_DIR="${FRONTEND_DEPLOY_DIR:-/var/www/news-collector-jp}"
 
-cd "$FRONTEND_DIR"
-
-NODE_BIN=""
-if command -v node >/dev/null 2>&1; then
-  NODE_BIN="$(command -v node)"
-else
-  # Bootstrap a local Node.js (LTS v20) if not installed
-  OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  ARCH_RAW="$(uname -m)"
-  case "$ARCH_RAW" in
-    x86_64|amd64) ARCH="x64" ;;
-    aarch64|arm64) ARCH="arm64" ;;
-    *) echo "Unsupported arch: $ARCH_RAW" >&2; exit 1 ;;
-  esac
-  NODE_VER="v20.18.0"
-  NODE_DIR="$ROOT_DIR/.cache/node-$NODE_VER-$OS-$ARCH"
-  NODE_TGZ="node-$NODE_VER-$OS-$ARCH.tar.xz"
-  if [ ! -x "$NODE_DIR/bin/node" ]; then
-    mkdir -p "$ROOT_DIR/.cache"
-    curl -fsSLo "$ROOT_DIR/.cache/$NODE_TGZ" "https://nodejs.org/dist/$NODE_VER/$NODE_TGZ"
-    rm -rf "$NODE_DIR"
-    tar -xJf "$ROOT_DIR/.cache/$NODE_TGZ" -C "$ROOT_DIR/.cache"
-  fi
-  export PATH="$NODE_DIR/bin:$PATH"
-  NODE_BIN="$NODE_DIR/bin/node"
-fi
-
-if [ -z "$NODE_BIN" ]; then
-  echo "Failed to find or install Node.js" >&2
-  exit 1
-fi
-
-# Pick package manager
-if command -v pnpm >/dev/null 2>&1; then
-  PKG=pnpm
-elif command -v yarn >/dev/null 2>&1; then
-  PKG=yarn
-else
-  PKG=npm
-fi
-
-if [ "$PKG" = npm ]; then
-  npm install --silent
-  npm run build
-else
-  $PKG install --silent
-  $PKG run build
-fi
-
-if [ ! -d "$FRONTEND_DIR/dist" ]; then
-  echo "Build failed: dist directory not found." >&2
+if [ ! -f "$FRONTEND_DIR/index.html" ] || [ ! -f "$FRONTEND_DIR/app.js" ] || [ ! -f "$FRONTEND_DIR/styles.css" ]; then
+  echo "Lightweight frontend files are missing in $FRONTEND_DIR" >&2
   exit 1
 fi
 
@@ -66,14 +17,13 @@ fi
 
 mkdir -p "$DEPLOY_DIR"
 
-if command -v rsync >/dev/null 2>&1; then
-  rsync -av --delete "$FRONTEND_DIR/dist/" "$DEPLOY_DIR/"
-else
-  # Fallback when rsync is unavailable: clean target then copy over.
-  shopt -s dotglob
-  rm -rf "$DEPLOY_DIR"/*
-  cp -a "$FRONTEND_DIR/dist/." "$DEPLOY_DIR/"
-  shopt -u dotglob
+# Keep static brand assets used by the landing page, while replacing the app shell.
+if [ -d "$DEPLOY_DIR/assets" ]; then
+  rm -rf "$DEPLOY_DIR/assets"
 fi
 
-echo "Frontend built and deployed to $DEPLOY_DIR"
+cp "$FRONTEND_DIR/index.html" "$DEPLOY_DIR/index.html"
+cp "$FRONTEND_DIR/app.js" "$DEPLOY_DIR/app.js"
+cp "$FRONTEND_DIR/styles.css" "$DEPLOY_DIR/styles.css"
+
+echo "Lightweight frontend deployed to $DEPLOY_DIR"
