@@ -1,0 +1,19 @@
+[Unit]
+Description=AgentDuck backend API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/news-collector
+Environment=BACKEND_PORT=8001
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/root/anaconda3/bin:/root/miniconda3/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash -lc 'cd /opt/news-collector && ./scripts/start-backend.sh __run_backend'
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

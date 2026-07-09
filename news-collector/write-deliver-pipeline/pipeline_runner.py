@@ -898,6 +898,7 @@ def main() -> None:
             print("没有匹配的管线可执行", flush=True)
             return
         single_target = bool(getattr(args, "id", None)) or bool(getattr(args, "name", None))
+        failures = 0
         for p in ps:
             debug_only = bool(getattr(args, "debug_only", False))
             if debug_only and int(p.debug_enabled or 0) != 1:
@@ -919,9 +920,13 @@ def main() -> None:
                 run_one(conn, p, debug_only=debug_only)
                 print(f"[DONE] {p.name}", flush=True)
             except SystemExit as e:
+                failures += 1
                 print(f"[FAIL] {p.name}: {e}", flush=True)
             except Exception as e:
+                failures += 1
                 print(f"[FAIL] {p.name}: {e}", flush=True)
+        if failures:
+            raise SystemExit(f"{failures} pipeline(s) failed")
 
 
 if __name__ == "__main__":
