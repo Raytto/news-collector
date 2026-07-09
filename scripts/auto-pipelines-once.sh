@@ -112,13 +112,19 @@ print("[INFO] Pipeline DB configuration looks good.", file=sys.stderr)
 PY
 }
 
-activate_runtime() {
-  if command -v "$PYTHON" >/dev/null 2>&1; then
-    return 0
+load_project_env() {
+  if [ -f "$ROOT_DIR/.env" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    source "$ROOT_DIR/.env"
+    set +a
   fi
+}
 
+activate_runtime() {
+  local conda_env_path="${CONDA_ENV_PATH:-/root/anaconda3/envs/$ENV_NAME}"
   if ! command -v conda >/dev/null 2>&1; then
-    for base in "$HOME/miniconda3" "$HOME/anaconda3" "/opt/conda" "/root/anaconda3"; do
+    for base in "$HOME/miniconda3" "$HOME/anaconda3" "/root/anaconda3" "/opt/conda"; do
       if [ -f "$base/etc/profile.d/conda.sh" ]; then
         # shellcheck source=/dev/null
         source "$base/etc/profile.d/conda.sh"
@@ -128,11 +134,22 @@ activate_runtime() {
   fi
   if command -v conda >/dev/null 2>&1; then
     eval "$(conda shell.bash hook)"
-    if conda activate "$ENV_NAME" >/dev/null 2>&1; then
+    if [ -d "$conda_env_path" ] && conda activate "$conda_env_path" >/dev/null 2>&1; then
       local found
       found="$(command -v python3 2>/dev/null || command -v python 2>/dev/null)"
       if [ -n "$found" ]; then
         PYTHON="$found"
+        export PYTHON
+        echo "[INFO] Activated conda env: $conda_env_path" >&2
+        return 0
+      fi
+    elif conda activate "$ENV_NAME" >/dev/null 2>&1; then
+      local found
+      found="$(command -v python3 2>/dev/null || command -v python 2>/dev/null)"
+      if [ -n "$found" ]; then
+        PYTHON="$found"
+        export PYTHON
+        echo "[INFO] Activated conda env: $ENV_NAME" >&2
         return 0
       fi
     fi
@@ -143,22 +160,30 @@ activate_runtime() {
     source "$ROOT_DIR/.venv/bin/activate"
     if [ -x "$ROOT_DIR/.venv/bin/python" ]; then
       PYTHON="$ROOT_DIR/.venv/bin/python"
+      export PYTHON
       return 0
     fi
     local venv_py
     venv_py="$(command -v python3 2>/dev/null || command -v python 2>/dev/null)"
     if [ -n "$venv_py" ]; then
       PYTHON="$venv_py"
+      export PYTHON
       return 0
     fi
   fi
 
+  if command -v "$PYTHON" >/dev/null 2>&1; then
+    export PYTHON
+    return 0
+  fi
   if command -v python3 >/dev/null 2>&1; then
     PYTHON="python3"
+    export PYTHON
     return 0
   fi
   if command -v python >/dev/null 2>&1; then
     PYTHON="python"
+    export PYTHON
     return 0
   fi
 
@@ -170,12 +195,13 @@ run_once() {
   if ! activate_runtime; then
     return 1
   fi
+  load_project_env
   echo "[INFO] Using python interpreter: $PYTHON" >&2
 
   echo "[INFO] Applying AI metrics migration (idempotent)..." >&2
   $PYTHON "$ROOT_DIR/scripts/migrations/202510_ai_metrics_refactor.py" --db "$ROOT_DIR/data/info.db" || true
   echo "[INFO] Applying pipeline refactor migration (idempotent)..." >&2
-  $PYTHON -c "import sqlite3,sys;from pathlib import Path;sql=Path('$ROOT_DIR/scripts/migrations/pipeline_refactor.sql');conn=sqlite3.connect('$ROOT_DIR/data/info.db');conn.executescript(sql.read_text());conn.commit();conn.close()" || true
+  $PYTHON "$ROOT_DIR/scripts/migrations/pipeline_refactor.py" --db "$ROOT_DIR/data/info.db" || true
 
   check_pipeline_config
 
@@ -184,4 +210,4 @@ run_once() {
 }
 
 
-run_once || true
+run_once

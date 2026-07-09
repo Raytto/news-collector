@@ -8,6 +8,11 @@ AgentDuck runs from `/opt/news-collector` and is managed by systemd.
 - `agentduck-pipelines.timer`: daily scheduler.
 - `agentduck-pipelines.service`: one-shot collect/evaluate/write/deliver pipeline triggered by the timer.
 
+The pipeline service must run inside the `news-collector` conda environment.
+Production AI and mail credentials are provided by that environment, so running
+the pipeline with the base Python interpreter will collect articles but fail
+before writing and delivery.
+
 Tracked unit files live in:
 
 ```text
@@ -95,6 +100,11 @@ systemctl start agentduck-pipelines.service
 Manual runs trigger real collection, evaluation, writing, and delivery.
 
 The timer runs daily at server-local `09:30`. The server timezone is `Asia/Shanghai`.
+
+If any enabled pipeline fails, `agentduck-pipelines.service` exits non-zero.
+This is intentional: `systemctl status agentduck-pipelines.service` and
+`journalctl -u agentduck-pipelines.service` should show a failed run instead of
+a false success.
 
 ## Current verification
 
